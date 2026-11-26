@@ -82,10 +82,20 @@ def summarize_document():
         return _error(str(error), 400)
     except GeminiServiceError as error:
         current_app.logger.warning(
-            'Document processing failed: filename=%s http_status=%d total_duration_seconds=%.3f',
-            filename, error.status_code, time.monotonic() - started_at,
+            'Document processing failed: filename=%s exception_type=%s http_status=%d total_duration_seconds=%.3f',
+            filename, type(error).__name__, error.status_code, time.monotonic() - started_at,
         )
         return _error(str(error), error.status_code)
+    except Exception as error:
+        # Keep provider/processing failures diagnosable in Render logs while
+        # never returning exception text, prompts, paths, or SDK details to a
+        # browser. The application-level handler is still a final safety net
+        # for failures outside this route.
+        current_app.logger.exception(
+            'Unexpected document processing failure: filename=%s exception_type=%s total_duration_seconds=%.3f',
+            filename, type(error).__name__, time.monotonic() - started_at,
+        )
+        return _error('The document could not be processed due to a server error. Please try again later.', 500)
 
     return jsonify({
         'success': True,

@@ -21,18 +21,21 @@ def create_app() -> Flask:
     flask_app.config.from_object(Config)
     flask_app.logger.setLevel(logging.INFO)
     frontend_url = flask_app.config['FRONTEND_URL']
-    if flask_app.config['IS_PRODUCTION'] and not frontend_url:
-        raise RuntimeError('FRONTEND_URL must be set for a production deployment.')
     # Flask counts multipart boundaries and form headers toward this limit.  Leave
     # room for that small overhead while validate_upload enforces the actual
     # document limit of 10 MiB.
     flask_app.config['MAX_CONTENT_LENGTH'] = MAX_FILE_SIZE + (1024 * 1024)
 
-    CORS(
-        flask_app,
-        resources={r'/api/*': {'origins': frontend_url}},
-        methods=['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    )
+    # Vercel serves the frontend and Flask function from the same origin, so
+    # CORS is not required for the deployed browser upload path. If an
+    # explicit frontend origin is configured, enable CORS for that origin;
+    # leaving it unset must not prevent the API function from starting.
+    if frontend_url:
+        CORS(
+            flask_app,
+            resources={r'/api/*': {'origins': frontend_url}},
+            methods=['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+        )
 
     flask_app.register_blueprint(health_bp)
     flask_app.register_blueprint(summarize_bp)
@@ -53,10 +56,12 @@ def register_error_handlers(flask_app: Flask) -> None:
 
     @flask_app.errorhandler(Exception)
     def handle_unexpected_error(error: Exception):
-        flask_app.logger.exception('Unhandled application error: %s', error)
+        # Keep the traceback in server logs for diagnosis. Do not serialize
+        # exception text because SDK errors can contain request details.
+        flask_app.logger.exception('Unhandled application error: exception_type=%s', type(error).__name__)
         return jsonify({
             'success': False,
-            'message': 'An unexpected server error occurred.',
+            'message': 'The document could not be processed due to a server error. Please try again later.',
             'status': 'error',
         }), 500
 

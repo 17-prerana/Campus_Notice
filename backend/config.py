@@ -21,8 +21,15 @@ class Config:
     GEMINI_RETRY_ATTEMPTS = 2
     SUPABASE_URL = os.getenv('SUPABASE_URL')
     SUPABASE_SECRET_KEY = os.getenv('SUPABASE_SECRET_KEY')
-    # Local development remains convenient, while deployed instances must
-    # explicitly declare their permitted frontend origin.
-    FRONTEND_URL = os.getenv('FRONTEND_URL') or (None if IS_PRODUCTION else 'http://localhost:5173')
+    # Local development remains convenient. On Vercel, use the deployment
+    # URL when FRONTEND_URL has not been configured explicitly; same-origin
+    # requests do not need CORS, but this keeps cross-origin API calls from a
+    # Vercel preview/deployment origin working as well.
+    _VERCEL_URL = os.getenv('VERCEL_URL')
+    FRONTEND_URL = (
+        os.getenv('FRONTEND_URL')
+        or (f'https://{_VERCEL_URL}' if IS_PRODUCTION and _VERCEL_URL else None)
+        or (None if IS_PRODUCTION else 'http://localhost:5173')
+    )
     MAX_CONTENT_LENGTH = 10 * 1024 * 1024
     JSON_SORT_KEYS = False

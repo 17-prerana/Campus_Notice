@@ -1,4 +1,16 @@
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? (import.meta.env.DEV ? 'http://localhost:5000' : '')
+const configuredApiBaseUrl = import.meta.env.VITE_API_BASE_URL?.trim()
+const isLocalApiUrl = configuredApiBaseUrl && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/?$/i.test(configuredApiBaseUrl)
+const API_BASE_URL = import.meta.env.PROD
+  ? (configuredApiBaseUrl && !isLocalApiUrl ? configuredApiBaseUrl.replace(/\/$/, '') : '')
+  : (configuredApiBaseUrl || 'http://localhost:5000')
+const GENERIC_PROCESSING_ERROR = 'The document could not be processed.'
+
+function messageForFailedResponse(status, data) {
+  if (typeof data?.message === 'string' && data.message.trim()) return data.message
+  if (status === 413) return 'The document is too large. Please choose a file smaller than 10 MB.'
+  if (status >= 500) return 'The document could not be processed because the server is temporarily unavailable.'
+  return 'Unable to complete the request.'
+}
 
 /** Makes a request to the Flask API and returns parsed JSON. */
 export async function apiRequest(path, options = {}) {
@@ -9,7 +21,7 @@ export async function apiRequest(path, options = {}) {
 
   const data = await response.json().catch(() => ({}))
   if (!response.ok) {
-    throw new Error(data.message ?? 'Unable to complete the request.')
+    throw new Error(messageForFailedResponse(response.status, data))
   }
 
   return data
@@ -41,7 +53,7 @@ export function summarizeDocument(file, onProgress) {
       if (request.status >= 200 && request.status < 300 && data.success === true && data.summary) {
         resolve(data)
       } else {
-        reject(new Error(data.message ?? 'The document could not be processed.'))
+        reject(new Error(messageForFailedResponse(request.status, data) || GENERIC_PROCESSING_ERROR))
       }
     })
     request.addEventListener('error', () => reject(new Error('Unable to reach the College Notice API.')))

@@ -180,6 +180,18 @@ class SummarizeRouteTests(unittest.TestCase):
         response = self.post_file(text_pdf_bytes(), 'exam_notice.pdf')
         self.assertEqual(response.status_code, 503)
 
+    @patch('routes.summarize.extract_document_text')
+    @patch('routes.summarize.GeminiService')
+    def test_unexpected_processing_failure_returns_safe_500(self, gemini_class, extract_text):
+        extract_text.side_effect = RuntimeError('internal provider details must not be public')
+        response = self.post_file(text_pdf_bytes(), 'exam_notice.pdf')
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(
+            response.json['message'],
+            'The document could not be processed due to a server error. Please try again later.',
+        )
+        self.assertNotIn('internal provider details', response.get_data(as_text=True))
+
 
 class DocumentExtractionTests(unittest.TestCase):
     def make_pdf(self, with_text: bool) -> str:

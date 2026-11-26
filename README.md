@@ -125,7 +125,7 @@ This repository deploys as one Vercel project. The Vite frontend is built from `
    | `APP_ENV` | `production` |
    | `GEMINI_API_KEY` | Your secret Gemini API key |
    | `GEMINI_MODEL` | Optional; defaults to `gemini-3.8-flash` |
-   | `FRONTEND_URL` | The exact frontend origin, for example `https://your-project.vercel.app` |
+   | `FRONTEND_URL` | Optional exact frontend origin, for example `https://your-project.vercel.app`; Vercel uses `VERCEL_URL` automatically when omitted |
 
    Do not set `VITE_API_BASE_URL` in Vercel. The production frontend uses the same-origin API paths `/api/health` and `/api/v1/summarize`, so the Gemini key is never shipped to the browser.
 5. Deploy from the Vercel dashboard. Confirm `GET https://your-project.vercel.app/api/health` returns a healthy JSON response, then test a small PDF or image upload.
