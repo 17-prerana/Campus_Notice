@@ -2,6 +2,8 @@
 
 import json
 import logging
+import random
+import time
 from typing import Any
 
 import httpx
@@ -16,6 +18,7 @@ class GeminiServiceError(RuntimeError):
     """Base error for safe, client-facing Gemini failures."""
 
     status_code = 503
+    error_code = 'gemini_unavailable'
 
 
 class GeminiServiceUnavailableError(GeminiServiceError):
@@ -24,30 +27,37 @@ class GeminiServiceUnavailableError(GeminiServiceError):
 
 class GeminiRequestTimeoutError(GeminiServiceError):
     status_code = 504
+    error_code = 'timeout'
 
 
 class GeminiRateLimitError(GeminiServiceError):
     status_code = 429
+    error_code = 'rate_limit'
 
 
 class GeminiAuthenticationError(GeminiServiceError):
-    status_code = 502
+    status_code = 401
+    error_code = 'authentication'
 
 
 class GeminiBadRequestError(GeminiServiceError):
     status_code = 400
+    error_code = 'invalid_request'
 
 
 class GeminiModelNotFoundError(GeminiServiceError):
-    status_code = 502
+    status_code = 404
+    error_code = 'unsupported_model'
 
 
 class GeminiInvalidResponseError(GeminiServiceError):
     status_code = 502
+    error_code = 'invalid_response'
 
 
 class GeminiConfigurationError(GeminiServiceError):
     """Raised when Gemini has not been configured locally."""
+    error_code = 'configuration'
 
 
 SUMMARY_SCHEMA: dict[str, Any] = {
@@ -81,7 +91,7 @@ SUMMARY_SCHEMA: dict[str, Any] = {
 class GeminiService:
     """Uses the official Google GenAI SDK while keeping credentials server-side."""
 
-    def __init__(self, api_key: str | None, model: str, *, timeout_ms: int = 15_000, retry_attempts: int = 2) -> None:
+    def __init__(self, api_key: str | None, model: str, fallback_model: str | None = None, *, timeout_ms: int = 15_000, retry_attempts: int = 2) -> None:
         if not api_key:
             raise GeminiConfigurationError('Gemini is not configured on the server.')
         self._api_key = api_key.strip()
@@ -90,16 +100,15 @@ class GeminiService:
             http_options=types.HttpOptions(
                 timeout=timeout_ms,
                 retry_options=types.HttpRetryOptions(
-                    attempts=retry_attempts,
-                    initial_delay=1,
-                    max_delay=2,
-                    # Do not retry 503 inside the SDK: preserve Google's
-                    # explicit temporary-unavailable diagnostic for callers.
-                    http_status_codes=[429, 500, 502, 504],
+                    # Retries are deliberately owned below so model fallback,
+                    # Retry-After, and the total request budget are visible.
+                    attempts=1,
                 ),
             ),
         )
-        self.model = model
+        self.model = model.strip()
+        self.fallback_model = (fallback_model or '').strip() or None
+        self.retry_attempts = min(max(int(retry_attempts), 0), 2)
 
     def extract_text_from_image(self, image_data: bytes, mime_type: str, source_label: str) -> str:
         prompt = (
@@ -110,12 +119,13 @@ class GeminiService:
         )
         try:
             logger.info('Gemini OCR request started: model=%s', self.model)
-            response = self.client.models.generate_content(
-                model=self.model,
-                contents=[prompt, types.Part.from_bytes(data=image_data, mime_type=mime_type)],
+            response = self._generate_content(
+                [prompt, types.Part.from_bytes(data=image_data, mime_type=mime_type)], 'OCR',
             )
             text = (response.text or '').strip()
         except Exception as error:  # SDK exceptions vary by transport and version.
+            if isinstance(error, GeminiServiceError):
+                raise
             self._log_request_error('OCR', error)
             raise self._request_error(error, 'OCR') from error
         logger.info('Gemini OCR request completed: model=%s', self.model)
@@ -136,10 +146,8 @@ NOTICE TEXT:
 {extracted_text}'''
         try:
             logger.info('Gemini summarisation request started: model=%s', self.model)
-            response = self.client.models.generate_content(
-                model=self.model,
-                contents=prompt,
-                config=types.GenerateContentConfig(
+            response = self._generate_content(
+                prompt, 'summarisation', config=types.GenerateContentConfig(
                     response_mime_type='application/json',
                     response_schema=SUMMARY_SCHEMA,
                 ),
@@ -148,11 +156,58 @@ NOTICE TEXT:
         except (json.JSONDecodeError, TypeError, ValueError) as error:
             self._log_request_error('summarisation response parsing', error)
             raise GeminiInvalidResponseError('Gemini returned an invalid summary response.') from error
+        except GeminiServiceError:
+            raise
         except Exception as error:
             self._log_request_error('summarisation', error)
             raise self._request_error(error, 'summarisation') from error
         logger.info('Gemini summarisation request completed: model=%s', self.model)
         return _normalise_summary(payload, source_information, warnings)
+
+    def _generate_content(self, contents: Any, operation: str, **kwargs: Any) -> Any:
+        """Call each verified-capability model with at most two retries."""
+        models = [self.model]
+        if self.fallback_model and self.fallback_model != self.model:
+            verified = self._verified_fallback_model()
+            if verified:
+                models.append(verified)
+        last_error: GeminiServiceError | None = None
+        for model in models:
+            for attempt in range(self.retry_attempts + 1):
+                try:
+                    logger.info('Gemini %s request started: model=%s attempt=%d', operation, model, attempt + 1)
+                    return self.client.models.generate_content(model=model, contents=contents, **kwargs)
+                except Exception as error:
+                    self._log_request_error(operation, error)
+                    mapped = self._request_error(error, operation)
+                    if isinstance(mapped, GeminiServiceUnavailableError) and operation == 'OCR':
+                        mapped.error_code = 'ocr_failure'
+                    last_error = mapped
+                    status = _provider_status_code(error)
+                    if not _is_retryable_status(status) or attempt >= self.retry_attempts:
+                        break
+                    delay = _retry_delay(attempt, error)
+                    logger.warning('Gemini %s transient failure; retrying in %.2fs: model=%s', operation, delay, model)
+                    time.sleep(delay)
+            if last_error and not _can_fallback(last_error):
+                raise last_error
+            if last_error:
+                logger.warning('Gemini %s primary model failed; trying verified fallback if available', operation)
+        raise last_error or GeminiServiceUnavailableError(f'Gemini {operation} is currently unavailable.')
+
+    def _verified_fallback_model(self) -> str | None:
+        """Verify the configured fallback supports generateContent for this key."""
+        try:
+            for model in self.client.models.list():
+                name = str(getattr(model, 'name', '') or '')
+                short_name = name.rsplit('/', 1)[-1]
+                actions = getattr(model, 'supported_actions', None) or []
+                if short_name == self.fallback_model and 'generateContent' in actions:
+                    return short_name
+        except Exception as error:
+            # A failed verification must never turn into a guessed model call.
+            self._log_request_error('model verification', error)
+        return None
 
     @staticmethod
     def _request_error(error: Exception, operation: str) -> GeminiServiceError:
@@ -174,6 +229,8 @@ NOTICE TEXT:
             return GeminiAuthenticationError('The Gemini API key was rejected or lacks permission. Check GEMINI_API_KEY and its Google AI Studio project.')
         if status_code == 404:
             return GeminiModelNotFoundError('The configured Gemini model is unavailable. Set GEMINI_MODEL to a model enabled for this API key.')
+        if status_code == 504:
+            return GeminiRequestTimeoutError(f'Gemini {operation} timed out. Please try again.')
         if status_code in {500, 502}:
             return GeminiServiceUnavailableError(f'Gemini {operation} returned a provider server error. Please try again shortly.')
         if status_code == 503:
@@ -211,6 +268,34 @@ def _provider_status_code(error: Exception) -> int | None:
 def _provider_message(error: Exception) -> str:
     value = getattr(error, 'message', None) or str(error)
     return value if isinstance(value, str) else str(value)
+
+
+def _is_retryable_status(status_code: int | None) -> bool:
+    return status_code in {429, 500, 502, 503}
+
+
+def _can_fallback(error: GeminiServiceError) -> bool:
+    return error.status_code in {404, 429, 500, 502, 503}
+
+
+def _retry_delay(attempt: int, error: Exception) -> float:
+    """Keep backoff short enough for a serverless request (0.25s, 0.5s max)."""
+    retry_after = _retry_after_seconds(error)
+    if retry_after is not None:
+        return min(max(retry_after, 0.0), 2.0)
+    base = min(0.25 * (2 ** attempt), 1.0)
+    return min(base + random.uniform(0.0, base * 0.25), 1.25)
+
+
+def _retry_after_seconds(error: Exception) -> float | None:
+    headers = getattr(getattr(error, 'response', None), 'headers', None) or getattr(error, 'headers', None)
+    if not headers:
+        return None
+    value = headers.get('retry-after') or headers.get('Retry-After')
+    try:
+        return float(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
 
 
 def _normalise_summary(payload: Any, source_information: str, warnings: list[str]) -> dict[str, Any]:

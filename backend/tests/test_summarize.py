@@ -141,13 +141,15 @@ class SummarizeRouteTests(unittest.TestCase):
 
     @patch('routes.summarize.extract_document_text')
     @patch('routes.summarize.GeminiService')
-    def test_gemini_503_is_reported(self, gemini_class, extract_text):
+    def test_gemini_503_uses_safe_local_summary(self, gemini_class, extract_text):
         extract_text.return_value = (NOTICE_TEXT, 'Direct PDF text.', [])
         gemini_class.return_value.summarize_notice.side_effect = GeminiServiceUnavailableError('High demand')
 
         response = self.post_file(text_pdf_bytes(), 'seminar.pdf')
 
-        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json['summary_mode'], 'local')
+        self.assertIn('local extractive summary', response.json['warning'])
 
     @patch('routes.summarize.extract_document_text')
     @patch('routes.summarize.GeminiService')
@@ -236,13 +238,99 @@ class DocumentExtractionTests(unittest.TestCase):
 
 
 class GeminiServiceTests(unittest.TestCase):
+    def _summary_response(self):
+        return type('Response', (), {'text': '{"notice_title":"Notice","short_summary":"Summary"}'})()
+
+    def _model(self, name):
+        return type('Model', (), {'name': f'models/{name}', 'supported_actions': ['generateContent']})()
+
+    @patch('services.gemini_service.time.sleep')
+    @patch('services.gemini_service.genai.Client')
+    def test_primary_model_success(self, client_class, _sleep):
+        service = GeminiService('test-key', 'primary')
+        service.client.models.generate_content.return_value = self._summary_response()
+        result = service.summarize_notice('notice text', 'direct extraction', [])
+        self.assertEqual(result['notice_title'], 'Notice')
+        self.assertEqual(service.client.models.generate_content.call_count, 1)
+
+    @patch('services.gemini_service.time.sleep')
+    @patch('services.gemini_service.genai.Client')
+    def test_primary_503_retries_then_succeeds(self, client_class, sleep):
+        class ProviderError(Exception):
+            code = 503
+        service = GeminiService('test-key', 'primary')
+        service.client.models.generate_content.side_effect = [ProviderError(), ProviderError(), self._summary_response()]
+        service.summarize_notice('notice text', 'direct extraction', [])
+        self.assertEqual(service.client.models.generate_content.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+
+    @patch('services.gemini_service.time.sleep')
+    @patch('services.gemini_service.genai.Client')
+    def test_primary_failure_uses_verified_fallback(self, client_class, _sleep):
+        class ProviderError(Exception):
+            code = 503
+        service = GeminiService('test-key', 'primary', 'fallback')
+        service.client.models.list.return_value = [self._model('fallback')]
+        service.client.models.generate_content.side_effect = [ProviderError(), ProviderError(), ProviderError(), self._summary_response()]
+        service.summarize_notice('notice text', 'direct extraction', [])
+        calls = service.client.models.generate_content.call_args_list
+        self.assertEqual(calls[-1].kwargs['model'], 'fallback')
+        self.assertEqual(len(calls), 4)
+
+    @patch('services.gemini_service.time.sleep')
+    @patch('services.gemini_service.genai.Client')
+    def test_both_models_failing_is_bounded(self, client_class, _sleep):
+        class ProviderError(Exception):
+            code = 503
+        service = GeminiService('test-key', 'primary', 'fallback')
+        service.client.models.list.return_value = [self._model('fallback')]
+        service.client.models.generate_content.side_effect = ProviderError()
+        with self.assertRaises(GeminiServiceUnavailableError):
+            service.summarize_notice('notice text', 'direct extraction', [])
+        self.assertEqual(service.client.models.generate_content.call_count, 6)
+
+    @patch('services.gemini_service.genai.Client')
+    def test_rate_limit_is_distinct_and_not_infinite(self, client_class):
+        class ProviderError(Exception):
+            code = 429
+        service = GeminiService('test-key', 'primary')
+        service.client.models.generate_content.side_effect = ProviderError()
+        with self.assertRaises(GeminiRateLimitError):
+            service.summarize_notice('notice text', 'direct extraction', [])
+        self.assertEqual(service.client.models.generate_content.call_count, 3)
+
+    @patch('services.gemini_service.genai.Client')
+    def test_authentication_and_unsupported_model_are_not_retried(self, client_class):
+        class AuthError(Exception):
+            code = 401
+        class ModelError(Exception):
+            code = 404
+        service = GeminiService('test-key', 'primary')
+        service.client.models.generate_content.side_effect = AuthError()
+        with self.assertRaises(GeminiAuthenticationError):
+            service.summarize_notice('notice text', 'direct extraction', [])
+        self.assertEqual(service.client.models.generate_content.call_count, 1)
+        service.client.models.generate_content.reset_mock(side_effect=True)
+        service.client.models.generate_content.side_effect = ModelError()
+        with self.assertRaises(GeminiModelNotFoundError):
+            service.summarize_notice('notice text', 'direct extraction', [])
+        self.assertEqual(service.client.models.generate_content.call_count, 1)
+
+    @patch('services.gemini_service.genai.Client')
+    def test_ocr_failure_is_separate_from_summarization_failure(self, client_class):
+        class ProviderError(Exception):
+            code = 503
+        service = GeminiService('test-key', 'primary')
+        service.client.models.generate_content.side_effect = ProviderError()
+        with self.assertRaises(GeminiServiceUnavailableError) as raised:
+            service.extract_text_from_image(b'image', 'image/png', 'notice.png')
+        self.assertEqual(raised.exception.error_code, 'ocr_failure')
     @patch('services.gemini_service.genai.Client')
     def test_gemini_failures_are_logged_without_api_key(self, client_class):
         service = GeminiService('test-secret-key', 'test-model')
         self.assertEqual(client_class.call_args.kwargs['http_options'].timeout, 15_000)
         retry_options = client_class.call_args.kwargs['http_options'].retry_options
-        self.assertEqual(retry_options.attempts, 2)
-        self.assertEqual(retry_options.http_status_codes, [429, 500, 502, 504])
+        self.assertEqual(retry_options.attempts, 1)
         service.client.models.generate_content.side_effect = RuntimeError('Connection failed for test-secret-key')
 
         with self.assertLogs('services.gemini_service', level='ERROR') as logs:

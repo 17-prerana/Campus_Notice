@@ -12,8 +12,9 @@ from services.file_validation import FileTooLargeError, UnsupportedFileTypeError
 from services.gemini_service import (
     GeminiService,
     GeminiServiceError,
+    GeminiServiceUnavailableError,
 )
-from services.local_summarizer import LocalSummaryError
+from services.local_summarizer import LocalSummaryError, summarize_notice as summarize_locally
 
 
 summarize_bp = Blueprint('summarize', __name__)
@@ -38,12 +39,14 @@ def summarize_document():
             'Upload received: filename=%s file_type=%s size_bytes=%d',
             filename, validated.file_type, len(data),
         )
-        gemini = GeminiService(
-            current_app.config['GEMINI_API_KEY'],
-            current_app.config['GEMINI_MODEL'],
-            timeout_ms=current_app.config['GEMINI_REQUEST_TIMEOUT_MS'],
-            retry_attempts=current_app.config['GEMINI_RETRY_ATTEMPTS'],
-        )
+        gemini_options = {
+            'timeout_ms': current_app.config['GEMINI_REQUEST_TIMEOUT_MS'],
+            'retry_attempts': current_app.config['GEMINI_RETRY_ATTEMPTS'],
+        }
+        fallback_model = current_app.config.get('GEMINI_FALLBACK_MODEL')
+        if fallback_model:
+            gemini_options['fallback_model'] = fallback_model
+        gemini = GeminiService(current_app.config['GEMINI_API_KEY'], current_app.config['GEMINI_MODEL'], **gemini_options)
         with tempfile.TemporaryDirectory(prefix='college-notice-') as temporary_directory:
             file_path = Path(temporary_directory, filename)
             file_path.write_bytes(data)
@@ -58,9 +61,18 @@ def summarize_document():
         current_app.logger.info('Gemini summarisation started: filename=%s', filename)
         if not extracted_text.strip():
             raise DocumentExtractionError('No readable text was found in this document.')
-        summary = gemini.summarize_notice(extracted_text, source_information, warnings)
-        summary_mode = 'ai'
-        warning = None
+        try:
+            summary = gemini.summarize_notice(extracted_text, source_information, warnings)
+            summary_mode = 'ai'
+            warning = None
+        except GeminiServiceUnavailableError:
+            # Direct PDF text is already trustworthy input, so a bounded
+            # provider outage can degrade to the deterministic extractive
+            # summariser. OCR failures never reach this branch.
+            summary = summarize_locally(extracted_text, source_information, warnings)
+            summary_mode = 'local'
+            warning = 'AI summarisation is temporarily unavailable; a local extractive summary was generated.'
+            current_app.logger.warning('AI summarisation unavailable; local summary returned: filename=%s', filename)
         current_app.logger.info(
             'Gemini summarisation completed: filename=%s total_duration_seconds=%.3f',
             filename, time.monotonic() - started_at,
@@ -70,13 +82,18 @@ def summarize_document():
     except UnsupportedFileTypeError as error:
         return _error(str(error), 415)
     except (UploadValidationError, DocumentExtractionError, LocalSummaryError) as error:
-        return _error(str(error), 400)
+        code = getattr(error, 'error_code', None)
+        if isinstance(error, LocalSummaryError):
+            code = 'summarization_failure'
+        if 'No readable text' in str(error):
+            code = 'empty_text'
+        return _error(str(error), 400, code)
     except GeminiServiceError as error:
         current_app.logger.warning(
             'Document processing failed: filename=%s exception_type=%s http_status=%d total_duration_seconds=%.3f',
             filename, type(error).__name__, error.status_code, time.monotonic() - started_at,
         )
-        return _error(str(error), error.status_code)
+        return _error(str(error), error.status_code, getattr(error, 'error_code', None))
     except Exception as error:
         # Keep provider/processing failures diagnosable in Render logs while
         # never returning exception text, prompts, paths, or SDK details to a
@@ -99,5 +116,20 @@ def summarize_document():
     }), 200
 
 
-def _error(message: str, status_code: int):
-    return jsonify({'success': False, 'message': message, 'status': 'error'}), status_code
+def _error(message: str, status_code: int, error_code: str | None = None):
+    error_code = error_code or 'request_error'
+    if status_code == 401:
+        error_code = 'authentication'
+    elif status_code == 403:
+        error_code = 'permission'
+    elif status_code == 404:
+        error_code = 'unsupported_model'
+    elif status_code == 429:
+        error_code = 'rate_limit'
+    elif status_code == 504:
+        error_code = 'timeout'
+    elif 'OCR' in message:
+        error_code = 'ocr_failure'
+    elif 'summaris' in message.lower() or 'summary' in message.lower():
+        error_code = 'summarization_failure'
+    return jsonify({'success': False, 'message': message, 'error_code': error_code, 'status': 'error'}), status_code

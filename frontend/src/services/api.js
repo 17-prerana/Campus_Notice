@@ -5,7 +5,21 @@ const API_BASE_URL = import.meta.env.PROD
   : (configuredApiBaseUrl || 'http://localhost:5000')
 const GENERIC_PROCESSING_ERROR = 'The document could not be processed.'
 
+const FRIENDLY_ERRORS = {
+  authentication: 'The Gemini API key is missing, invalid, or not permitted. Check the server configuration.',
+  permission: 'The Gemini API key does not have permission to use this service.',
+  unsupported_model: 'The configured Gemini model is not available for this API key. Update the model settings and try again.',
+  rate_limit: 'Gemini rate limit or quota reached. Please wait a moment and retry.',
+  timeout: 'Gemini took too long to respond. Please retry the notice.',
+  ocr_failure: 'This scanned notice could not be read by OCR. Check the image quality and retry.',
+  summarization_failure: 'The notice text was extracted, but summarization failed. Please retry.',
+  empty_text: 'No readable text was found in this PDF. Try a clearer scan or text-based PDF.',
+  invalid_pdf: 'The PDF could not be opened or rendered. Please choose a valid PDF.',
+  gemini_unavailable: 'Gemini is temporarily overloaded. Please retry in a moment.',
+}
+
 function messageForFailedResponse(status, data) {
+  if (data?.error_code && FRIENDLY_ERRORS[data.error_code]) return FRIENDLY_ERRORS[data.error_code]
   if (typeof data?.message === 'string' && data.message.trim()) return data.message
   if (status === 413) return 'The document is too large. Please choose a file smaller than 10 MB.'
   if (status >= 500) return 'The document could not be processed because the server is temporarily unavailable.'
@@ -39,7 +53,9 @@ export function summarizeDocument(file, onProgress) {
 
     const request = new XMLHttpRequest()
     request.open('POST', `${API_BASE_URL}/api/v1/summarize`)
-    request.timeout = 45_000
+    // Allow bounded Gemini retries plus model verification/fallback without
+    // making the browser give up before the Vercel function does.
+    request.timeout = 180_000
     request.setRequestHeader('Accept', 'application/json')
     request.upload.addEventListener('progress', (event) => {
       if (!event.lengthComputable) return

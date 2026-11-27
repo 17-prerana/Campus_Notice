@@ -61,6 +61,7 @@ Backend variables:
 | `APP_ENV` | Use `development` locally and `production` in Vercel. |
 | `GEMINI_API_KEY` | Server-only Google Gemini API credential; required for OCR and AI summaries. |
 | `GEMINI_MODEL` | Optional Gemini model name; defaults to `gemini-3.8-flash`. |
+| `GEMINI_FALLBACK_MODEL` | Optional fallback model. The service calls Google `models.list` and uses this only when it advertises `generateContent` for the key. |
 | `SUPABASE_URL` | Supabase project URL; required when database features are added. |
 | `SUPABASE_SECRET_KEY` | Server-only Supabase credential; do not expose it to the frontend. |
 | `FRONTEND_URL` | Allowed CORS origin, such as `http://localhost:5173`. |
@@ -125,12 +126,15 @@ This repository deploys as one Vercel project. The Vite frontend is built from `
    | `APP_ENV` | `production` |
    | `GEMINI_API_KEY` | Your secret Gemini API key |
    | `GEMINI_MODEL` | Optional; defaults to `gemini-3.8-flash` |
+   | `GEMINI_FALLBACK_MODEL` | Optional; set only to a model verified for this key and `generateContent` |
    | `FRONTEND_URL` | Optional exact frontend origin, for example `https://your-project.vercel.app`; Vercel uses `VERCEL_URL` automatically when omitted |
 
    Do not set `VITE_API_BASE_URL` in Vercel. The production frontend uses the same-origin API paths `/api/health` and `/api/v1/summarize`, so the Gemini key is never shipped to the browser.
 5. Deploy from the Vercel dashboard. Confirm `GET https://your-project.vercel.app/api/health` returns a healthy JSON response, then test a small PDF or image upload.
 
 Vercel Functions use the configured Python 3.12 runtime and have a 500 MB uncompressed Python function-bundle limit. Tests and fixture files are excluded from the runtime bundle. PyMuPDF must install its Linux wheel during Vercel's build; verify the first deployment log because the final dependency bundle size cannot be confirmed locally.
+
+Gemini calls use one initial request plus at most two retries for 429, 500, 502, and 503 responses. Backoff is jittered and capped; `Retry-After` is honored up to two seconds. Authentication, malformed requests, unsupported models, invalid PDFs, and response parsing errors are not blindly retried. If `GEMINI_FALLBACK_MODEL` is set, it is checked through Google's model list before either OCR or summarisation uses it.
 
 ### Vercel upload and execution limits
 

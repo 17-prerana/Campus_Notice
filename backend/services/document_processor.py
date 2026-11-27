@@ -10,6 +10,8 @@ from services.gemini_service import GeminiService
 class DocumentExtractionError(ValueError):
     """Raised when a document cannot yield readable notice text."""
 
+    error_code = 'invalid_pdf'
+
 
 def extract_document_text(file_path: Path, file_type: str, mime_type: str, gemini: GeminiService) -> tuple[str, str, list[str]]:
     """Return extracted text, source information, and OCR uncertainty warnings."""
