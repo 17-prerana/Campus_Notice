@@ -55,7 +55,9 @@ export function summarizeDocument(file, onProgress) {
     request.open('POST', `${API_BASE_URL}/api/v1/summarize`)
     // Allow bounded Gemini retries plus model verification/fallback without
     // making the browser give up before the Vercel function does.
-    request.timeout = 180_000
+    // The backend allows at most two short Gemini attempts before returning a
+    // local summary or a precise OCR error.
+    request.timeout = 30_000
     request.setRequestHeader('Accept', 'application/json')
     request.upload.addEventListener('progress', (event) => {
       if (!event.lengthComputable) return

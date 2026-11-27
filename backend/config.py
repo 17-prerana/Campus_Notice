@@ -18,8 +18,11 @@ class Config:
     GEMINI_API_KEY = os.getenv('GEMINI_API_KEY')
     GEMINI_MODEL = os.getenv('GEMINI_MODEL', 'gemini-3.8-flash')
     GEMINI_FALLBACK_MODEL = os.getenv('GEMINI_FALLBACK_MODEL', '')
-    GEMINI_REQUEST_TIMEOUT_MS = 15_000
-    GEMINI_RETRY_ATTEMPTS = 2
+    # Keep provider work comfortably below the browser and serverless budgets.
+    GEMINI_REQUEST_TIMEOUT_MS = 5_000
+    GEMINI_RETRY_ATTEMPTS = 1
+    GEMINI_TOTAL_BUDGET_MS = 12_000
+    DOCUMENT_PROCESSING_BUDGET_MS = 25_000
     SUPABASE_URL = os.getenv('SUPABASE_URL')
     SUPABASE_SECRET_KEY = os.getenv('SUPABASE_SECRET_KEY')
     # Local development remains convenient. On Vercel, use the deployment

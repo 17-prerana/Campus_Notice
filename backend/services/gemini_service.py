@@ -91,7 +91,7 @@ SUMMARY_SCHEMA: dict[str, Any] = {
 class GeminiService:
     """Uses the official Google GenAI SDK while keeping credentials server-side."""
 
-    def __init__(self, api_key: str | None, model: str, fallback_model: str | None = None, *, timeout_ms: int = 15_000, retry_attempts: int = 2) -> None:
+    def __init__(self, api_key: str | None, model: str, fallback_model: str | None = None, *, timeout_ms: int = 5_000, retry_attempts: int = 1, total_budget_ms: int = 12_000) -> None:
         if not api_key:
             raise GeminiConfigurationError('Gemini is not configured on the server.')
         self._api_key = api_key.strip()
@@ -109,6 +109,8 @@ class GeminiService:
         self.model = model.strip()
         self.fallback_model = (fallback_model or '').strip() or None
         self.retry_attempts = min(max(int(retry_attempts), 0), 2)
+        self.timeout_ms = max(int(timeout_ms), 1)
+        self.total_budget_ms = max(int(total_budget_ms), self.timeout_ms)
 
     def extract_text_from_image(self, image_data: bytes, mime_type: str, source_label: str) -> str:
         prompt = (
@@ -125,6 +127,7 @@ class GeminiService:
             text = (response.text or '').strip()
         except Exception as error:  # SDK exceptions vary by transport and version.
             if isinstance(error, GeminiServiceError):
+                error.error_code = 'ocr_failure'
                 raise
             self._log_request_error('OCR', error)
             raise self._request_error(error, 'OCR') from error
@@ -165,15 +168,18 @@ NOTICE TEXT:
         return _normalise_summary(payload, source_information, warnings)
 
     def _generate_content(self, contents: Any, operation: str, **kwargs: Any) -> Any:
-        """Call each verified-capability model with at most two retries."""
+        """Call verified models only while the operation budget can contain a request."""
+        deadline = time.monotonic() + (self.total_budget_ms / 1000)
         models = [self.model]
         if self.fallback_model and self.fallback_model != self.model:
-            verified = self._verified_fallback_model()
+            verified = self._verified_fallback_model(deadline)
             if verified:
                 models.append(verified)
         last_error: GeminiServiceError | None = None
         for model in models:
             for attempt in range(self.retry_attempts + 1):
+                if time.monotonic() + (self.timeout_ms / 1000) > deadline:
+                    break
                 try:
                     logger.info('Gemini %s request started: model=%s attempt=%d', operation, model, attempt + 1)
                     return self.client.models.generate_content(model=model, contents=contents, **kwargs)
@@ -187,6 +193,8 @@ NOTICE TEXT:
                     if not _is_retryable_status(status) or attempt >= self.retry_attempts:
                         break
                     delay = _retry_delay(attempt, error)
+                    if time.monotonic() + delay + (self.timeout_ms / 1000) > deadline:
+                        break
                     logger.warning('Gemini %s transient failure; retrying in %.2fs: model=%s', operation, delay, model)
                     time.sleep(delay)
             if last_error and not _can_fallback(last_error):
@@ -195,8 +203,10 @@ NOTICE TEXT:
                 logger.warning('Gemini %s primary model failed; trying verified fallback if available', operation)
         raise last_error or GeminiServiceUnavailableError(f'Gemini {operation} is currently unavailable.')
 
-    def _verified_fallback_model(self) -> str | None:
+    def _verified_fallback_model(self, deadline: float) -> str | None:
         """Verify the configured fallback supports generateContent for this key."""
+        if time.monotonic() + (self.timeout_ms / 1000) > deadline:
+            return None
         try:
             for model in self.client.models.list():
                 name = str(getattr(model, 'name', '') or '')
@@ -271,7 +281,7 @@ def _provider_message(error: Exception) -> str:
 
 
 def _is_retryable_status(status_code: int | None) -> bool:
-    return status_code in {429, 500, 502, 503}
+    return status_code in {429, 500, 502, 503, 504}
 
 
 def _can_fallback(error: GeminiServiceError) -> bool:

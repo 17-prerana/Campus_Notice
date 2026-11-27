@@ -85,12 +85,12 @@ class SummarizeRouteTests(unittest.TestCase):
         self.assertTrue(response.json['success'])
         self.assertEqual(response.json['filename'], 'exam_notice.pdf')
         self.assertEqual(response.json['file_type'], 'pdf')
-        self.assertEqual(response.json['extracted_text'], 'Exam notice')
+        self.assertIn('Exam notice:', response.json['extracted_text'])
         self.assertEqual(response.json['summary'], SUMMARY)
         self.assertEqual(response.json['summary_mode'], 'ai')
         self.assertNotIn('warning', response.json)
         gemini_class.assert_called_once_with(
-            'test-key', 'test-model', timeout_ms=15_000, retry_attempts=2,
+            'test-key', 'test-model', timeout_ms=5_000, retry_attempts=1, total_budget_ms=12_000,
         )
 
     @patch('routes.summarize.extract_document_text')
@@ -123,10 +123,11 @@ class SummarizeRouteTests(unittest.TestCase):
         response = self.post_file(b'%PDF-' + b'x' * (10 * 1024 * 1024), 'large.pdf')
         self.assertEqual(response.status_code, 413)
 
-    def test_missing_gemini_key_returns_503(self):
+    def test_missing_gemini_key_returns_local_summary_for_text_pdf(self):
         self.app.config['GEMINI_API_KEY'] = ''
         response = self.post_file(text_pdf_bytes(), 'exam_notice.pdf')
-        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json['summary_mode'], 'local')
 
     @patch('routes.summarize.extract_document_text')
     @patch('routes.summarize.GeminiService')
@@ -136,8 +137,8 @@ class SummarizeRouteTests(unittest.TestCase):
 
         response = self.post_file(text_pdf_bytes(), 'seminar.pdf')
 
-        self.assertEqual(response.status_code, 429)
-        self.assertEqual(response.json['message'], 'Quota exhausted')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json['summary_mode'], 'local')
 
     @patch('routes.summarize.extract_document_text')
     @patch('routes.summarize.GeminiService')
@@ -158,10 +159,28 @@ class SummarizeRouteTests(unittest.TestCase):
             'Gemini OCR is temporarily unavailable. Please try again shortly.',
         )
 
-        response = self.post_file(text_pdf_bytes(), 'scanned.pdf')
+        scanned = fitz.open()
+        scanned.new_page()
+        scanned_bytes = scanned.tobytes()
+        scanned.close()
+        response = self.post_file(scanned_bytes, 'scanned.pdf')
 
         self.assertEqual(response.status_code, 503)
         self.assertIn('OCR', response.json['message'])
+
+    @patch('routes.summarize.extract_document_text')
+    @patch('routes.summarize.GeminiService')
+    def test_gemini_ocr_timeout_is_reported_as_ocr_failure(self, gemini_class, extract_text):
+        error = GeminiRequestTimeoutError('Gemini OCR timed out.')
+        error.error_code = 'ocr_failure'
+        extract_text.side_effect = error
+        scanned = fitz.open()
+        scanned.new_page()
+        scanned_bytes = scanned.tobytes()
+        scanned.close()
+        response = self.post_file(scanned_bytes, 'scanned-timeout.pdf')
+        self.assertEqual(response.status_code, 504)
+        self.assertEqual(response.json['error_code'], 'ocr_failure')
 
     @patch('routes.summarize.extract_document_text')
     @patch('routes.summarize.GeminiService')
@@ -171,23 +190,34 @@ class SummarizeRouteTests(unittest.TestCase):
 
         response = self.post_file(text_pdf_bytes(), 'seminar.pdf')
 
-        self.assertEqual(response.status_code, 504)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json['summary_mode'], 'local')
+
+    @patch('routes.summarize.GeminiService')
+    def test_text_pdf_without_gemini_does_not_construct_client(self, gemini_class):
+        self.app.config['GEMINI_API_KEY'] = ''
+        response = self.post_file(text_pdf_bytes(), 'exam_notice.pdf')
+        self.assertEqual(response.status_code, 200)
+        gemini_class.assert_not_called()
 
     @patch('routes.summarize.extract_document_text')
+    @patch('routes.summarize.extract_pdf_direct_text')
     @patch('routes.summarize.GeminiService')
-    def test_empty_extracted_text_remains_an_error(self, _gemini_class, extract_text):
-        extract_text.return_value = ('', 'Direct PDF text.', [])
+    def test_empty_extracted_text_remains_an_error(self, _gemini_class, direct_text, extract_text):
+        direct_text.return_value = ('', '', [])
+        extract_text.return_value = ('', 'OCR text.', [])
         response = self.post_file(text_pdf_bytes(), 'empty.pdf')
         self.assertEqual(response.status_code, 400)
         self.assertFalse(response.json['success'])
 
     @patch('routes.summarize.GeminiService')
-    def test_gemini_failure_returns_503(self, gemini_class):
+    def test_gemini_failure_uses_local_summary(self, gemini_class):
         gemini_class.side_effect = GeminiServiceUnavailableError('Gemini is unavailable.')
         response = self.post_file(text_pdf_bytes(), 'exam_notice.pdf')
-        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json['summary_mode'], 'local')
 
-    @patch('routes.summarize.extract_document_text')
+    @patch('routes.summarize.extract_pdf_direct_text')
     @patch('routes.summarize.GeminiService')
     def test_unexpected_processing_failure_returns_safe_500(self, gemini_class, extract_text):
         extract_text.side_effect = RuntimeError('internal provider details must not be public')
@@ -259,10 +289,10 @@ class GeminiServiceTests(unittest.TestCase):
         class ProviderError(Exception):
             code = 503
         service = GeminiService('test-key', 'primary')
-        service.client.models.generate_content.side_effect = [ProviderError(), ProviderError(), self._summary_response()]
+        service.client.models.generate_content.side_effect = [ProviderError(), self._summary_response()]
         service.summarize_notice('notice text', 'direct extraction', [])
-        self.assertEqual(service.client.models.generate_content.call_count, 3)
-        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(service.client.models.generate_content.call_count, 2)
+        self.assertEqual(sleep.call_count, 1)
 
     @patch('services.gemini_service.time.sleep')
     @patch('services.gemini_service.genai.Client')
@@ -287,7 +317,7 @@ class GeminiServiceTests(unittest.TestCase):
         service.client.models.generate_content.side_effect = ProviderError()
         with self.assertRaises(GeminiServiceUnavailableError):
             service.summarize_notice('notice text', 'direct extraction', [])
-        self.assertEqual(service.client.models.generate_content.call_count, 6)
+        self.assertEqual(service.client.models.generate_content.call_count, 4)
 
     @patch('services.gemini_service.genai.Client')
     def test_rate_limit_is_distinct_and_not_infinite(self, client_class):
@@ -297,7 +327,7 @@ class GeminiServiceTests(unittest.TestCase):
         service.client.models.generate_content.side_effect = ProviderError()
         with self.assertRaises(GeminiRateLimitError):
             service.summarize_notice('notice text', 'direct extraction', [])
-        self.assertEqual(service.client.models.generate_content.call_count, 3)
+        self.assertEqual(service.client.models.generate_content.call_count, 2)
 
     @patch('services.gemini_service.genai.Client')
     def test_authentication_and_unsupported_model_are_not_retried(self, client_class):
@@ -328,7 +358,7 @@ class GeminiServiceTests(unittest.TestCase):
     @patch('services.gemini_service.genai.Client')
     def test_gemini_failures_are_logged_without_api_key(self, client_class):
         service = GeminiService('test-secret-key', 'test-model')
-        self.assertEqual(client_class.call_args.kwargs['http_options'].timeout, 15_000)
+        self.assertEqual(client_class.call_args.kwargs['http_options'].timeout, 5_000)
         retry_options = client_class.call_args.kwargs['http_options'].retry_options
         self.assertEqual(retry_options.attempts, 1)
         service.client.models.generate_content.side_effect = RuntimeError('Connection failed for test-secret-key')

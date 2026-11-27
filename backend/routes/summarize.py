@@ -7,7 +7,7 @@ from pathlib import Path
 from flask import Blueprint, current_app, jsonify, request
 from werkzeug.utils import secure_filename
 
-from services.document_processor import DocumentExtractionError, extract_document_text
+from services.document_processor import DocumentExtractionError, extract_document_text, extract_pdf_direct_text
 from services.file_validation import FileTooLargeError, UnsupportedFileTypeError, UploadValidationError, validate_upload
 from services.gemini_service import (
     GeminiService,
@@ -42,18 +42,33 @@ def summarize_document():
         gemini_options = {
             'timeout_ms': current_app.config['GEMINI_REQUEST_TIMEOUT_MS'],
             'retry_attempts': current_app.config['GEMINI_RETRY_ATTEMPTS'],
+            'total_budget_ms': current_app.config['GEMINI_TOTAL_BUDGET_MS'],
         }
         fallback_model = current_app.config.get('GEMINI_FALLBACK_MODEL')
         if fallback_model:
             gemini_options['fallback_model'] = fallback_model
-        gemini = GeminiService(current_app.config['GEMINI_API_KEY'], current_app.config['GEMINI_MODEL'], **gemini_options)
+        gemini = None
         with tempfile.TemporaryDirectory(prefix='college-notice-') as temporary_directory:
             file_path = Path(temporary_directory, filename)
             file_path.write_bytes(data)
             current_app.logger.info('Document extraction started: filename=%s file_type=%s', filename, validated.file_type)
-            extracted_text, source_information, warnings = extract_document_text(
-                file_path, validated.file_type, validated.mime_type, gemini,
-            )
+            if validated.file_type == 'pdf':
+                # This path is local and fast. Gemini is only constructed if
+                # the PDF really needs OCR, so a missing/provider-down Gemini
+                # service cannot block valid text-based PDFs.
+                extracted_text, source_information, warnings = extract_pdf_direct_text(file_path)
+                if not extracted_text:
+                    gemini = GeminiService(current_app.config['GEMINI_API_KEY'], current_app.config['GEMINI_MODEL'], **gemini_options)
+                    extracted_text, source_information, warnings = extract_document_text(
+                        file_path, validated.file_type, validated.mime_type, gemini,
+                        started_at + current_app.config['DOCUMENT_PROCESSING_BUDGET_MS'] / 1000,
+                    )
+            else:
+                gemini = GeminiService(current_app.config['GEMINI_API_KEY'], current_app.config['GEMINI_MODEL'], **gemini_options)
+                extracted_text, source_information, warnings = extract_document_text(
+                    file_path, validated.file_type, validated.mime_type, gemini,
+                    started_at + current_app.config['DOCUMENT_PROCESSING_BUDGET_MS'] / 1000,
+                )
         current_app.logger.info(
             'Document extraction completed: filename=%s duration_seconds=%.3f',
             filename, time.monotonic() - started_at,
@@ -62,13 +77,16 @@ def summarize_document():
         if not extracted_text.strip():
             raise DocumentExtractionError('No readable text was found in this document.')
         try:
+            if gemini is None:
+                if not current_app.config['GEMINI_API_KEY']:
+                    raise GeminiServiceUnavailableError('Gemini is not configured; using local summary.')
+                gemini = GeminiService(current_app.config['GEMINI_API_KEY'], current_app.config['GEMINI_MODEL'], **gemini_options)
             summary = gemini.summarize_notice(extracted_text, source_information, warnings)
             summary_mode = 'ai'
             warning = None
-        except GeminiServiceUnavailableError:
-            # Direct PDF text is already trustworthy input, so a bounded
-            # provider outage can degrade to the deterministic extractive
-            # summariser. OCR failures never reach this branch.
+        except GeminiServiceError:
+            # Any valid extracted text can be summarized deterministically.
+            # OCR failures happen before this block and remain OCR errors.
             summary = summarize_locally(extracted_text, source_information, warnings)
             summary_mode = 'local'
             warning = 'AI summarisation is temporarily unavailable; a local extractive summary was generated.'
@@ -117,19 +135,20 @@ def summarize_document():
 
 
 def _error(message: str, status_code: int, error_code: str | None = None):
-    error_code = error_code or 'request_error'
-    if status_code == 401:
-        error_code = 'authentication'
-    elif status_code == 403:
-        error_code = 'permission'
-    elif status_code == 404:
-        error_code = 'unsupported_model'
-    elif status_code == 429:
-        error_code = 'rate_limit'
-    elif status_code == 504:
-        error_code = 'timeout'
-    elif 'OCR' in message:
-        error_code = 'ocr_failure'
-    elif 'summaris' in message.lower() or 'summary' in message.lower():
-        error_code = 'summarization_failure'
+    if error_code is None:
+        error_code = 'request_error'
+        if status_code == 401:
+            error_code = 'authentication'
+        elif status_code == 403:
+            error_code = 'permission'
+        elif status_code == 404:
+            error_code = 'unsupported_model'
+        elif status_code == 429:
+            error_code = 'rate_limit'
+        elif status_code == 504:
+            error_code = 'timeout'
+        elif 'OCR' in message:
+            error_code = 'ocr_failure'
+        elif 'summaris' in message.lower() or 'summary' in message.lower():
+            error_code = 'summarization_failure'
     return jsonify({'success': False, 'message': message, 'error_code': error_code, 'status': 'error'}), status_code
