@@ -15,6 +15,7 @@ import httpx
 
 from services.gemini_service import (
     GeminiAuthenticationError,
+    GeminiBadRequestError,
     GeminiModelNotFoundError,
     GeminiRateLimitError,
     GeminiRequestTimeoutError,
@@ -129,42 +130,46 @@ class SummarizeRouteTests(unittest.TestCase):
 
     @patch('routes.summarize.extract_document_text')
     @patch('routes.summarize.GeminiService')
-    def test_gemini_quota_error_uses_local_fallback(self, gemini_class, extract_text):
+    def test_gemini_quota_error_is_reported_without_fake_summary(self, gemini_class, extract_text):
         extract_text.return_value = (NOTICE_TEXT, 'Direct PDF text.', [])
         gemini_class.return_value.summarize_notice.side_effect = GeminiRateLimitError('Quota exhausted')
 
         response = self.post_file(text_pdf_bytes(), 'seminar.pdf')
 
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json['summary_mode'], 'local')
-        self.assertIn('temporarily unavailable', response.json['warning'])
-        self.assertIn('15 December 2026', response.json['summary']['important_dates'])
-        self.assertTrue(any(
-            'register by 15 december 2026' in item.lower()
-            for item in response.json['summary']['action_items']
-        ))
+        self.assertEqual(response.status_code, 429)
+        self.assertEqual(response.json['message'], 'Quota exhausted')
 
     @patch('routes.summarize.extract_document_text')
     @patch('routes.summarize.GeminiService')
-    def test_gemini_503_uses_local_fallback(self, gemini_class, extract_text):
+    def test_gemini_503_is_reported(self, gemini_class, extract_text):
         extract_text.return_value = (NOTICE_TEXT, 'Direct PDF text.', [])
         gemini_class.return_value.summarize_notice.side_effect = GeminiServiceUnavailableError('High demand')
 
         response = self.post_file(text_pdf_bytes(), 'seminar.pdf')
 
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json['summary_mode'], 'local')
+        self.assertEqual(response.status_code, 503)
 
     @patch('routes.summarize.extract_document_text')
     @patch('routes.summarize.GeminiService')
-    def test_gemini_timeout_uses_local_fallback(self, gemini_class, extract_text):
+    def test_gemini_ocr_503_is_reported_as_ocr_failure(self, gemini_class, extract_text):
+        extract_text.side_effect = GeminiServiceUnavailableError(
+            'Gemini OCR is temporarily unavailable. Please try again shortly.',
+        )
+
+        response = self.post_file(text_pdf_bytes(), 'scanned.pdf')
+
+        self.assertEqual(response.status_code, 503)
+        self.assertIn('OCR', response.json['message'])
+
+    @patch('routes.summarize.extract_document_text')
+    @patch('routes.summarize.GeminiService')
+    def test_gemini_timeout_is_reported(self, gemini_class, extract_text):
         extract_text.return_value = (NOTICE_TEXT, 'Direct PDF text.', [])
         gemini_class.return_value.summarize_notice.side_effect = GeminiRequestTimeoutError('Timed out')
 
         response = self.post_file(text_pdf_bytes(), 'seminar.pdf')
 
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json['summary_mode'], 'local')
+        self.assertEqual(response.status_code, 504)
 
     @patch('routes.summarize.extract_document_text')
     @patch('routes.summarize.GeminiService')
@@ -237,7 +242,7 @@ class GeminiServiceTests(unittest.TestCase):
         self.assertEqual(client_class.call_args.kwargs['http_options'].timeout, 15_000)
         retry_options = client_class.call_args.kwargs['http_options'].retry_options
         self.assertEqual(retry_options.attempts, 2)
-        self.assertEqual(retry_options.http_status_codes, [429, 500, 502, 503, 504])
+        self.assertEqual(retry_options.http_status_codes, [429, 500, 502, 504])
         service.client.models.generate_content.side_effect = RuntimeError('Connection failed for test-secret-key')
 
         with self.assertLogs('services.gemini_service', level='ERROR') as logs:
@@ -273,6 +278,20 @@ class GeminiServiceTests(unittest.TestCase):
         )
         self.assertIsInstance(
             GeminiService._request_error(ProviderError(404), 'summarisation'), GeminiModelNotFoundError,
+        )
+        self.assertIsInstance(
+            GeminiService._request_error(ProviderError(400), 'summarisation'), GeminiBadRequestError,
+        )
+        self.assertEqual(GeminiService._request_error(ProviderError(500), 'summarisation').status_code, 503)
+        self.assertIn('OCR', str(GeminiService._request_error(ProviderError(503), 'OCR')))
+
+    def test_invalid_api_key_message_on_400_maps_to_authentication_error(self):
+        class ProviderError(Exception):
+            code = 400
+            message = 'API key not valid. Please pass a valid API key.'
+
+        self.assertIsInstance(
+            GeminiService._request_error(ProviderError(), 'summarisation'), GeminiAuthenticationError,
         )
 
 

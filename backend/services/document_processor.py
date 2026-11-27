@@ -33,7 +33,10 @@ def _extract_pdf_text(file_path: Path, gemini: GeminiService) -> tuple[str, str,
 
         ocr_pages = []
         for index, page in enumerate(document):
-            image_data = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False).tobytes('png')
+            try:
+                image_data = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False).tobytes('png')
+            except (RuntimeError, ValueError) as error:
+                raise DocumentExtractionError('A PDF page could not be rendered for OCR.') from error
             page_text = gemini.extract_text_from_image(image_data, 'image/png', f'{file_path.name}, page {index + 1}')
             ocr_pages.append(f'[Page {index + 1}]\n{page_text}')
         text = '\n\n'.join(ocr_pages).strip()

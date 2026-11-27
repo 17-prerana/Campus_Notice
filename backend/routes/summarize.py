@@ -10,13 +10,10 @@ from werkzeug.utils import secure_filename
 from services.document_processor import DocumentExtractionError, extract_document_text
 from services.file_validation import FileTooLargeError, UnsupportedFileTypeError, UploadValidationError, validate_upload
 from services.gemini_service import (
-    GeminiRateLimitError,
-    GeminiRequestTimeoutError,
     GeminiService,
     GeminiServiceError,
-    GeminiServiceUnavailableError,
 )
-from services.local_summarizer import LocalSummaryError, summarize_notice as summarize_locally
+from services.local_summarizer import LocalSummaryError
 
 
 summarize_bp = Blueprint('summarize', __name__)
@@ -61,15 +58,9 @@ def summarize_document():
         current_app.logger.info('Gemini summarisation started: filename=%s', filename)
         if not extracted_text.strip():
             raise DocumentExtractionError('No readable text was found in this document.')
-        try:
-            summary = gemini.summarize_notice(extracted_text, source_information, warnings)
-            summary_mode = 'ai'
-            warning = None
-        except (GeminiRateLimitError, GeminiRequestTimeoutError, GeminiServiceUnavailableError) as error:
-            current_app.logger.warning('Gemini summary unavailable; using local fallback: filename=%s', filename)
-            summary = summarize_locally(extracted_text, source_information, warnings)
-            summary_mode = 'local'
-            warning = 'AI summarisation is temporarily unavailable; a local summary was generated from the extracted text.'
+        summary = gemini.summarize_notice(extracted_text, source_information, warnings)
+        summary_mode = 'ai'
+        warning = None
         current_app.logger.info(
             'Gemini summarisation completed: filename=%s total_duration_seconds=%.3f',
             filename, time.monotonic() - started_at,

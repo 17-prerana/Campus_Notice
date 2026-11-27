@@ -34,6 +34,10 @@ class GeminiAuthenticationError(GeminiServiceError):
     status_code = 502
 
 
+class GeminiBadRequestError(GeminiServiceError):
+    status_code = 400
+
+
 class GeminiModelNotFoundError(GeminiServiceError):
     status_code = 502
 
@@ -89,7 +93,9 @@ class GeminiService:
                     attempts=retry_attempts,
                     initial_delay=1,
                     max_delay=2,
-                    http_status_codes=[429, 500, 502, 503, 504],
+                    # Do not retry 503 inside the SDK: preserve Google's
+                    # explicit temporary-unavailable diagnostic for callers.
+                    http_status_codes=[429, 500, 502, 504],
                 ),
             ),
         )
@@ -150,18 +156,28 @@ NOTICE TEXT:
 
     @staticmethod
     def _request_error(error: Exception, operation: str) -> GeminiServiceError:
-        if isinstance(error, httpx.TimeoutException):
+        if isinstance(error, (httpx.TimeoutException, TimeoutError)):
             return GeminiRequestTimeoutError(f'Gemini {operation} timed out. Please try again.')
 
-        status_code = getattr(error, 'code', None)
+        status_code = _provider_status_code(error)
+        provider_message = _provider_message(error).lower()
+        if status_code == 400 and any(
+            marker in provider_message
+            for marker in ('api key', 'api_key', 'apikey', 'invalid key', 'unauthorized')
+        ):
+            return GeminiAuthenticationError('The Gemini API key was rejected. Check GEMINI_API_KEY in the server environment.')
+        if status_code == 400:
+            return GeminiBadRequestError(f'Gemini rejected the {operation} request. Check the configured model and request format.')
         if status_code == 429:
-            return GeminiRateLimitError('Gemini rate limit reached. Please try again shortly.')
+            return GeminiRateLimitError('Gemini quota or rate limit reached. Check Google AI Studio usage and try again after the limit resets.')
         if status_code in {401, 403}:
-            return GeminiAuthenticationError('Gemini authentication was rejected by the provider.')
+            return GeminiAuthenticationError('The Gemini API key was rejected or lacks permission. Check GEMINI_API_KEY and its Google AI Studio project.')
         if status_code == 404:
-            return GeminiModelNotFoundError('The configured Gemini model is unavailable for this API key.')
+            return GeminiModelNotFoundError('The configured Gemini model is unavailable. Set GEMINI_MODEL to a model enabled for this API key.')
+        if status_code in {500, 502}:
+            return GeminiServiceUnavailableError(f'Gemini {operation} returned a provider server error. Please try again shortly.')
         if status_code == 503:
-            return GeminiServiceUnavailableError('Gemini is temporarily unavailable. Please try again shortly.')
+            return GeminiServiceUnavailableError(f'Gemini {operation} is temporarily unavailable. Please try again shortly.')
         return GeminiServiceUnavailableError(f'Gemini {operation} is currently unavailable.')
 
     def _log_request_error(self, operation: str, error: Exception) -> None:
@@ -171,10 +187,30 @@ NOTICE TEXT:
             'Gemini %s failed: exception_type=%s http_status=%s api_status=%s message=%s',
             operation,
             type(error).__name__,
-            getattr(error, 'code', None),
+            _provider_status_code(error),
             getattr(error, 'status', None),
             message,
         )
+
+
+def _provider_status_code(error: Exception) -> int | None:
+    """Read status codes across google-genai SDK and transport exception versions."""
+    for value in (
+        getattr(error, 'code', None),
+        getattr(error, 'status_code', None),
+        getattr(getattr(error, 'response', None), 'status_code', None),
+    ):
+        try:
+            if value is not None:
+                return int(value)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _provider_message(error: Exception) -> str:
+    value = getattr(error, 'message', None) or str(error)
+    return value if isinstance(value, str) else str(value)
 
 
 def _normalise_summary(payload: Any, source_information: str, warnings: list[str]) -> dict[str, Any]:
