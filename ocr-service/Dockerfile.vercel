@@ -1,0 +1,33 @@
+FROM python:3.12-slim-bookworm
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    TESSDATA_PREFIX=/usr/share/tesseract-ocr/5/tessdata \
+    OCR_MAX_UPLOAD_BYTES=4194304 \
+    OCR_TIMEOUT_SECONDS=240 \
+    TESSERACT_PAGE_TIMEOUT_SECONDS=30
+
+RUN find /etc/apt -type f \( -name '*.list' -o -name '*.sources' \) -print0 \
+    | xargs -0 -r sed -i \
+        -e 's|http://deb.debian.org|https://deb.debian.org|g' \
+        -e 's|http://security.debian.org|https://security.debian.org|g' \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        tesseract-ocr \
+        tesseract-ocr-eng \
+        libglib2.0-0 \
+        libgl1 \
+        libgomp1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && tesseract --version \
+    && tesseract --list-langs 2>&1 | grep -E '^eng$'
+
+WORKDIR /app
+COPY requirements.txt ./
+RUN pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir -r requirements.txt
+
+COPY server.py ./
+
+EXPOSE 80
+CMD ["sh", "-c", "exec uvicorn server:app --host 0.0.0.0 --port ${PORT:-80} --workers 1"]
