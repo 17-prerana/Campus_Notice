@@ -57,14 +57,13 @@ def summarize_document():
                 # the PDF really needs OCR, so a missing/provider-down Gemini
                 # service cannot block valid text-based PDFs.
                 extracted_text, source_information, warnings = extract_pdf_direct_text(file_path)
-                if not extracted_text:
+                if not extracted_text and current_app.config['GEMINI_API_KEY']:
                     gemini = GeminiService(current_app.config['GEMINI_API_KEY'], current_app.config['GEMINI_MODEL'], **gemini_options)
-                    extracted_text, source_information, warnings = extract_document_text(
-                        file_path, validated.file_type, validated.mime_type, gemini,
-                        started_at + current_app.config['DOCUMENT_PROCESSING_BUDGET_MS'] / 1000,
-                    )
+                if not extracted_text:
+                    extracted_text, source_information, warnings = extract_document_text(file_path, validated.file_type, validated.mime_type, gemini, started_at + current_app.config['DOCUMENT_PROCESSING_BUDGET_MS'] / 1000)
             else:
-                gemini = GeminiService(current_app.config['GEMINI_API_KEY'], current_app.config['GEMINI_MODEL'], **gemini_options)
+                if current_app.config['GEMINI_API_KEY']:
+                    gemini = GeminiService(current_app.config['GEMINI_API_KEY'], current_app.config['GEMINI_MODEL'], **gemini_options)
                 extracted_text, source_information, warnings = extract_document_text(
                     file_path, validated.file_type, validated.mime_type, gemini,
                     started_at + current_app.config['DOCUMENT_PROCESSING_BUDGET_MS'] / 1000,
@@ -105,7 +104,8 @@ def summarize_document():
             code = 'summarization_failure'
         if 'No readable text' in str(error):
             code = 'empty_text'
-        return _error(str(error), 400, code)
+        status_code = getattr(error, 'status_code', 400)
+        return _error(str(error), status_code, code)
     except GeminiServiceError as error:
         current_app.logger.warning(
             'Document processing failed: filename=%s exception_type=%s http_status=%d total_duration_seconds=%.3f',
