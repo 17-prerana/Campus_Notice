@@ -10,7 +10,7 @@ from unittest.mock import patch
 import fitz
 
 from app import create_app
-from services.document_processor import extract_document_text
+from services.document_processor import DocumentExtractionError, OcrUnavailableError, extract_document_text, extract_pdf_direct_text, get_tesseract_diagnostic
 import httpx
 
 from services.gemini_service import (
@@ -75,6 +75,14 @@ class SummarizeRouteTests(unittest.TestCase):
         self.assertEqual(response.json['status'], 'healthy')
         self.assertTrue(response.json['success'])
 
+    @patch('routes.health.get_tesseract_diagnostic', return_value={'available': False, 'version': None, 'languages': [], 'message': 'Tesseract OCR is not available in this runtime.'})
+    def test_ocr_health_check_is_safe_when_binary_is_missing(self, _diagnostic):
+        response = self.client.get('/api/health/ocr')
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json['success'])
+        self.assertEqual(response.json['status'], 'degraded')
+        self.assertNotIn('path', response.json)
+
     @patch('routes.summarize.extract_document_text')
     @patch('routes.summarize.GeminiService')
     def test_text_pdf_returns_summary(self, gemini_class, extract_text):
@@ -90,7 +98,7 @@ class SummarizeRouteTests(unittest.TestCase):
         self.assertEqual(response.json['summary_mode'], 'ai')
         self.assertNotIn('warning', response.json)
         gemini_class.assert_called_once_with(
-            'test-key', 'test-model', timeout_ms=5_000, retry_attempts=1, total_budget_ms=12_000,
+            'test-key', 'test-model', timeout_ms=20_000, retry_attempts=1, total_budget_ms=30_000,
         )
 
     @patch('routes.summarize.extract_document_text')
@@ -252,7 +260,23 @@ class DocumentExtractionTests(unittest.TestCase):
         finally:
             os.unlink(path)
 
-    def test_scanned_pdf_uses_vision_ocr(self):
+    def test_mixed_pdf_does_not_use_direct_text_fast_path(self):
+        document = fitz.open()
+        page = document.new_page()
+        page.insert_text((72, 72), 'Embedded page text.')
+        document.new_page()
+        temporary_file = tempfile.NamedTemporaryFile(suffix='.pdf', delete=False)
+        temporary_file.write(document.tobytes())
+        temporary_file.close()
+        document.close()
+        try:
+            text, source, warnings = extract_pdf_direct_text(Path(temporary_file.name))
+            self.assertEqual((text, source, warnings), ('', '', []))
+        finally:
+            os.unlink(temporary_file.name)
+
+    @patch('services.document_processor._tesseract_bytes', side_effect=OcrUnavailableError('not installed'))
+    def test_scanned_pdf_uses_vision_ocr_when_tesseract_unavailable(self, _tesseract):
         class FakeGemini:
             def extract_text_from_image(self, *_args):
                 return 'OCR transcribed notice text.'
@@ -265,6 +289,92 @@ class DocumentExtractionTests(unittest.TestCase):
             self.assertTrue(warnings)
         finally:
             os.unlink(path)
+
+    @patch('services.document_processor._ensure_tesseract_available', side_effect=OcrUnavailableError('Tesseract is unavailable'))
+    def test_mixed_pdf_ocr_falls_back_only_for_image_pages(self, _tesseract):
+        class FakeGemini:
+            def extract_text_from_image(self, *_args):
+                return 'Scanned page text.'
+
+        document = fitz.open()
+        page = document.new_page()
+        page.insert_text((72, 72), 'Embedded page text.')
+        document.new_page()
+        temporary_file = tempfile.NamedTemporaryFile(suffix='.pdf', delete=False)
+        temporary_file.write(document.tobytes())
+        temporary_file.close()
+        document.close()
+        try:
+            text, source, warnings = extract_document_text(Path(temporary_file.name), 'pdf', 'application/pdf', FakeGemini())
+            self.assertIn('[Page 1]\nEmbedded page text.', text)
+            self.assertIn('[Page 2]\nScanned page text.', text)
+            self.assertIn('mixed 2-page PDF', source)
+            self.assertTrue(warnings)
+        finally:
+            os.unlink(temporary_file.name)
+
+    @patch('services.document_processor._ensure_tesseract_available', return_value={'version': 'tesseract 5', 'languages': ['eng']})
+    @patch('services.document_processor._tesseract_bytes', side_effect=['First scanned page', 'Second scanned page'])
+    def test_multipage_scanned_pdf_uses_local_tesseract(self, _tesseract, _diagnostic):
+        document = fitz.open()
+        document.new_page()
+        document.new_page()
+        temporary_file = tempfile.NamedTemporaryFile(suffix='.pdf', delete=False)
+        temporary_file.write(document.tobytes())
+        temporary_file.close()
+        document.close()
+        try:
+            text, source, warnings = extract_document_text(Path(temporary_file.name), 'pdf', 'application/pdf', None)
+            self.assertIn('[Page 1]\nFirst scanned page', text)
+            self.assertIn('[Page 2]\nSecond scanned page', text)
+            self.assertIn('local Tesseract OCR', source)
+            self.assertTrue(warnings)
+        finally:
+            os.unlink(temporary_file.name)
+
+    @patch('services.document_processor._tesseract_bytes', side_effect=OcrUnavailableError('not installed'))
+    def test_scanned_pdf_without_ocr_provider_returns_clear_failure(self, _tesseract):
+        path = self.make_pdf(with_text=False)
+        try:
+            with self.assertRaises(DocumentExtractionError) as raised:
+                extract_document_text(Path(path), 'pdf', 'application/pdf', None)
+            self.assertEqual(raised.exception.error_code, 'ocr_failure')
+            self.assertIn('Tesseract', str(raised.exception))
+        finally:
+            os.unlink(path)
+
+    def test_scanned_pdf_page_count_is_bounded(self):
+        document = fitz.open()
+        for _ in range(41):
+            document.new_page()
+        temporary_file = tempfile.NamedTemporaryFile(suffix='.pdf', delete=False)
+        temporary_file.write(document.tobytes())
+        temporary_file.close()
+        document.close()
+        try:
+            with self.assertRaises(DocumentExtractionError) as raised:
+                extract_document_text(Path(temporary_file.name), 'pdf', 'application/pdf', None)
+            self.assertEqual(raised.exception.error_code, 'ocr_failure')
+            self.assertIn('40 pages', str(raised.exception))
+        finally:
+            os.unlink(temporary_file.name)
+
+    @patch('services.document_processor.subprocess.run', side_effect=FileNotFoundError())
+    def test_tesseract_diagnostic_reports_missing_binary_without_paths(self, _run):
+        diagnostic = get_tesseract_diagnostic()
+        self.assertFalse(diagnostic['available'])
+        self.assertEqual(diagnostic['languages'], [])
+        self.assertNotIn('TESSERACT_CMD', str(diagnostic))
+        self.assertNotIn('backend', str(diagnostic))
+
+    @patch('services.document_processor.subprocess.run')
+    def test_tesseract_diagnostic_reports_missing_english_data(self, run):
+        version = type('Completed', (), {'stdout': 'tesseract 5.3.0\n'})()
+        languages = type('Completed', (), {'stdout': 'List of available languages in "/tmp":\nosd\n'})()
+        run.side_effect = [version, languages]
+        diagnostic = get_tesseract_diagnostic()
+        self.assertFalse(diagnostic['available'])
+        self.assertEqual(diagnostic['languages'], [])
 
 
 class GeminiServiceTests(unittest.TestCase):
@@ -358,9 +468,10 @@ class GeminiServiceTests(unittest.TestCase):
     @patch('services.gemini_service.genai.Client')
     def test_gemini_failures_are_logged_without_api_key(self, client_class):
         service = GeminiService('test-secret-key', 'test-model')
-        self.assertEqual(client_class.call_args.kwargs['http_options'].timeout, 5_000)
+        self.assertEqual(client_class.call_args.kwargs['http_options'].timeout, 20_000)
         retry_options = client_class.call_args.kwargs['http_options'].retry_options
         self.assertEqual(retry_options.attempts, 1)
+        self.assertEqual(service.total_budget_ms, 30_000)
         service.client.models.generate_content.side_effect = RuntimeError('Connection failed for test-secret-key')
 
         with self.assertLogs('services.gemini_service', level='ERROR') as logs:

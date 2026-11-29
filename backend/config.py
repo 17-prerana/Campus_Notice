@@ -19,10 +19,19 @@ class Config:
     GEMINI_MODEL = os.getenv('GEMINI_MODEL', 'gemini-3.8-flash')
     GEMINI_FALLBACK_MODEL = os.getenv('GEMINI_FALLBACK_MODEL', '')
     # Keep provider work comfortably below the browser and serverless budgets.
-    GEMINI_REQUEST_TIMEOUT_MS = 5_000
+    GEMINI_REQUEST_TIMEOUT_MS = 20_000
     GEMINI_RETRY_ATTEMPTS = 1
-    GEMINI_TOTAL_BUDGET_MS = 12_000
-    DOCUMENT_PROCESSING_BUDGET_MS = 25_000
+    GEMINI_TOTAL_BUDGET_MS = 30_000
+    # Leave headroom below the Vercel function's 300-second maximum while
+    # allowing scanned multipage PDFs to OCR one page at a time.
+    DOCUMENT_PROCESSING_BUDGET_MS = 240_000
+    # Optional path to the Tesseract executable. Vercel deployments should
+    # provide a compatible binary through the runtime/image or leave this
+    # unset to use the configured Gemini OCR fallback.
+    TESSERACT_CMD = os.getenv('TESSERACT_CMD', '')
+    TESSDATA_PREFIX = os.getenv('TESSDATA_PREFIX', '')
+    OCR_MAX_PAGES = 40
+    OCR_MAX_PIXELS_PER_PAGE = 20_000_000
     SUPABASE_URL = os.getenv('SUPABASE_URL')
     SUPABASE_SECRET_KEY = os.getenv('SUPABASE_SECRET_KEY')
     # Local development remains convenient. On Vercel, use the deployment

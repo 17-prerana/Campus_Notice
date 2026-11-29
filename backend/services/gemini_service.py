@@ -91,7 +91,7 @@ SUMMARY_SCHEMA: dict[str, Any] = {
 class GeminiService:
     """Uses the official Google GenAI SDK while keeping credentials server-side."""
 
-    def __init__(self, api_key: str | None, model: str, fallback_model: str | None = None, *, timeout_ms: int = 5_000, retry_attempts: int = 1, total_budget_ms: int = 12_000) -> None:
+    def __init__(self, api_key: str | None, model: str, fallback_model: str | None = None, *, timeout_ms: int = 20_000, retry_attempts: int = 1, total_budget_ms: int = 30_000) -> None:
         if not api_key:
             raise GeminiConfigurationError('Gemini is not configured on the server.')
         self._api_key = api_key.strip()
