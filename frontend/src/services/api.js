@@ -56,9 +56,10 @@ export function chatWithNotice(question, documentText, history = []) {
   })
 }
 
-/** Upload one document and report browser upload progress before server processing begins. */
+/** Upload one document and report transport progress plus the known server stage. */
 export function summarizeDocument(file, onProgress) {
   return new Promise((resolve, reject) => {
+    const requestStartedAt = performance.now()
     const formData = new FormData()
     formData.append('file', file)
 
@@ -68,25 +69,34 @@ export function summarizeDocument(file, onProgress) {
     // making the browser give up before the Vercel function does.
     // The backend allows at most two short Gemini attempts before returning a
     // local summary or a precise OCR error.
-    request.timeout = 240_000
+    request.timeout = 270_000
     request.setRequestHeader('Accept', 'application/json')
     request.upload.addEventListener('progress', (event) => {
       if (!event.lengthComputable) return
       const percent = Math.round((event.loaded / event.total) * 100)
-      onProgress?.({ stage: percent === 100 ? 'processing' : 'uploading', percent })
+      onProgress?.({ stage: 'uploading', percent })
     })
-    request.upload.addEventListener('loadend', () => onProgress?.({ stage: 'processing', percent: 100 }))
+    request.upload.addEventListener('loadend', () => onProgress?.({
+      stage: file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')
+        ? 'extracting-pdf-text'
+        : 'processing-image',
+      percent: null,
+    }))
     request.addEventListener('load', () => {
       let data = {}
       try { data = JSON.parse(request.responseText) } catch { /* Handled below. */ }
+      data.frontend_request_ms = Math.round(performance.now() - requestStartedAt)
+      onProgress?.({ stage: 'preparing-results', percent: null, request_ms: data.frontend_request_ms })
       if (request.status >= 200 && request.status < 300 && data.success === true && data.summary) {
         resolve(data)
       } else {
         reject(new Error(messageForFailedResponse(request.status, data) || GENERIC_PROCESSING_ERROR))
       }
     })
-    request.addEventListener('error', () => reject(new Error('Unable to reach the College Notice API.')))
-    request.addEventListener('timeout', () => reject(new Error('The processing request timed out. Please try again.')))
+    request.addEventListener('error', () => reject(new Error(navigator.onLine === false
+      ? 'No network connection. Check your connection and try again.'
+      : 'Unable to reach the College Notice API. Make sure the backend is running and CORS is enabled.')))
+    request.addEventListener('timeout', () => reject(new Error('The processing request exceeded the server processing window. Please retry the notice.')))
     request.addEventListener('abort', () => reject(new Error('The processing request was cancelled.')))
     request.send(formData)
   })
