@@ -61,8 +61,8 @@ Backend variables:
 | `APP_ENV` | Use `development` locally and `production` in Vercel. |
 | `GEMINI_API_KEY` | Optional server-only Google Gemini credential. It is used for AI summaries and as the final OCR fallback. |
 | `TESSERACT_CMD` | Optional path to the Tesseract executable. Tesseract is preferred for local OCR; leave unset when the runtime provides `tesseract` on `PATH`. |
-| `GEMINI_MODEL` | Optional Gemini model name; defaults to `gemini-3.8-flash`. |
-| `GEMINI_FALLBACK_MODEL` | Optional fallback model. The service calls Google `models.list` and uses this only when it advertises `generateContent` for the key. |
+| `GEMINI_MODEL` | Optional Gemini model name; defaults to `gemini-3.5-flash-lite`. |
+| `GEMINI_FALLBACK_MODEL` | Optional fallback model. It is called only after a retryable primary failure; configure a compatible `generateContent` model for the key. No preflight `models.list` verification call is made. |
 | `TESSERACT_CMD` | Optional path to a Linux Tesseract executable. The executable and its native libraries must be bundled separately; `pytesseract` alone is not sufficient. |
 | `TESSDATA_PREFIX` | Optional path to the directory containing `eng.traineddata` and other Tesseract language files. |
 | `SUPABASE_URL` | Supabase project URL; required when database features are added. |
@@ -117,7 +117,7 @@ Expected response:
 
 ## Vercel deployment
 
-This repository deploys as one Vercel project. The Vite frontend is built from `frontend/`, and Vercel runs the Flask WSGI application through the root `app.py` entry point as the backend function. The root `vercel.json` supplies the Vite build/output settings and function configuration; `pyproject.toml` identifies the Python dependencies.
+This repository deploys as one Vercel project. The Vite frontend is built from `frontend/`, and Vercel runs the Flask WSGI application through `api/index.py`, which imports the existing `backend/app.py` application. The root `vercel.json` supplies the Vite build/output settings and function configuration.
 
 1. Push this repository to GitHub, then choose **Add New → Project** in Vercel and import the repository.
 2. Keep the Vercel project **Root Directory** set to the repository root. Do not set it to `frontend/` or `backend/`.
@@ -128,7 +128,7 @@ This repository deploys as one Vercel project. The Vite frontend is built from `
    | --- | --- |
    | `APP_ENV` | `production` |
    | `GEMINI_API_KEY` | Your secret Gemini API key |
-   | `GEMINI_MODEL` | Optional; defaults to `gemini-3.8-flash` |
+   | `GEMINI_MODEL` | Optional; defaults to `gemini-3.5-flash-lite` |
    | `GEMINI_FALLBACK_MODEL` | Optional; set only to a model verified for this key and `generateContent` |
    | `FRONTEND_URL` | Optional exact frontend origin, for example `https://your-project.vercel.app`; Vercel uses `VERCEL_URL` automatically when omitted |
 
@@ -137,11 +137,11 @@ This repository deploys as one Vercel project. The Vite frontend is built from `
 
 Vercel Functions use the configured Python 3.12 runtime and have a 500 MB uncompressed Python function-bundle limit. Tests and fixture files are excluded from the runtime bundle. PyMuPDF must install its Linux wheel during Vercel's build; verify the first deployment log because the final dependency bundle size cannot be confirmed locally.
 
-Gemini calls use one initial request plus at most two retries for 429, 500, 502, and 503 responses. Backoff is jittered and capped; `Retry-After` is honored up to two seconds. Authentication, malformed requests, unsupported models, invalid PDFs, and response parsing errors are not blindly retried. If `GEMINI_FALLBACK_MODEL` is set, it is checked through Google's model list before either OCR or summarisation uses it.
+Summary calls use one initial request plus at most two retries for 429, 500, 502, and 503 responses. OCR calls make one attempt per model and move directly to the configured fallback after a retryable primary failure, avoiding a second full timeout for every scanned page. Backoff is jittered and capped; `Retry-After` is honored up to two seconds. Authentication, malformed requests, unsupported models, invalid PDFs, and response parsing errors are not blindly retried. If `GEMINI_FALLBACK_MODEL` is set, it is used only after a retryable primary failure; the fallback generation request is the compatibility check and no separate `models.list` request is made.
 
 ### Vercel upload and execution limits
 
-The local API supports files up to 10 MB, but Vercel Functions currently limit request and response bodies to 4.5 MB. Files larger than 4.5 MB will be rejected by Vercel before Flask can process them. Scanned multi-page PDFs are rendered in memory and OCRed page by page. The application prefers Tesseract, with Gemini used only when configured and local OCR is unavailable. Vercel does not provide a system Tesseract binary by default, so a deployment that needs provider-independent OCR must supply a compatible binary and set `TESSERACT_CMD`.
+The application validation limit is 10 MB, but Vercel Functions currently limit request and response bodies to 4.5 MB. Files larger than 4.5 MB are rejected by Vercel before Flask can process them, so the deployed upload path does not support the full local 10 MB limit. Scanned multi-page PDFs are rendered in bounded batches and OCRed page by page. The application prefers Tesseract, with Gemini used only when configured and local OCR is unavailable. Vercel does not provide a system Tesseract binary by default, so a deployment that needs provider-independent OCR must supply a compatible binary and set `TESSERACT_CMD`.
 
 ## Main features
 
