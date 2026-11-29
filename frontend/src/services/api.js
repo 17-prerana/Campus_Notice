@@ -11,7 +11,7 @@ const FRIENDLY_ERRORS = {
   unsupported_model: 'The configured Gemini model is not available for this API key. Update the model settings and try again.',
   rate_limit: 'Gemini rate limit or quota reached. Please wait a moment and retry.',
   timeout: 'Gemini took too long to respond. Please retry the notice.',
-  ocr_failure: 'This scanned notice could not be read by OCR. Check the image quality and retry.',
+  ocr_failure: 'OCR could not read one or more pages of this notice. Check the scan quality and retry.',
   summarization_failure: 'The notice text was extracted, but summarization failed. Please retry.',
   empty_text: 'No readable text was found in this PDF. Try a clearer scan or text-based PDF.',
   invalid_pdf: 'The PDF could not be opened or rendered. Please choose a valid PDF.',
@@ -19,6 +19,9 @@ const FRIENDLY_ERRORS = {
 }
 
 function messageForFailedResponse(status, data) {
+  // Backend OCR diagnostics are deliberately sanitized server-side and are
+  // more useful than hiding every OCR failure behind one generic message.
+  if (data?.error_code === 'ocr_failure' && typeof data?.message === 'string' && data.message.trim()) return data.message
   if (data?.error_code && FRIENDLY_ERRORS[data.error_code]) return FRIENDLY_ERRORS[data.error_code]
   if (typeof data?.message === 'string' && data.message.trim()) return data.message
   if (status === 413) return 'The document is too large. Please choose a file smaller than 10 MB.'
@@ -57,7 +60,7 @@ export function summarizeDocument(file, onProgress) {
     // making the browser give up before the Vercel function does.
     // The backend allows at most two short Gemini attempts before returning a
     // local summary or a precise OCR error.
-    request.timeout = 30_000
+    request.timeout = 240_000
     request.setRequestHeader('Accept', 'application/json')
     request.upload.addEventListener('progress', (event) => {
       if (!event.lengthComputable) return
