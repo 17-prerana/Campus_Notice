@@ -59,9 +59,12 @@ Backend variables:
 | Variable | Purpose |
 | --- | --- |
 | `APP_ENV` | Use `development` locally and `production` in Vercel. |
-| `GEMINI_API_KEY` | Server-only Google Gemini API credential; required for OCR and AI summaries. |
+| `GEMINI_API_KEY` | Optional server-only Google Gemini credential. It is used for AI summaries and as the final OCR fallback. |
+| `TESSERACT_CMD` | Optional path to the Tesseract executable. Tesseract is preferred for local OCR; leave unset when the runtime provides `tesseract` on `PATH`. |
 | `GEMINI_MODEL` | Optional Gemini model name; defaults to `gemini-3.8-flash`. |
 | `GEMINI_FALLBACK_MODEL` | Optional fallback model. The service calls Google `models.list` and uses this only when it advertises `generateContent` for the key. |
+| `TESSERACT_CMD` | Optional path to a Linux Tesseract executable. The executable and its native libraries must be bundled separately; `pytesseract` alone is not sufficient. |
+| `TESSDATA_PREFIX` | Optional path to the directory containing `eng.traineddata` and other Tesseract language files. |
 | `SUPABASE_URL` | Supabase project URL; required when database features are added. |
 | `SUPABASE_SECRET_KEY` | Server-only Supabase credential; do not expose it to the frontend. |
 | `FRONTEND_URL` | Allowed CORS origin, such as `http://localhost:5173`. |
@@ -138,7 +141,7 @@ Gemini calls use one initial request plus at most two retries for 429, 500, 502,
 
 ### Vercel upload and execution limits
 
-The local API supports files up to 10 MB, but Vercel Functions currently limit request and response bodies to 4.5 MB. Files larger than 4.5 MB will be rejected by Vercel before Flask can process them. This configuration deliberately preserves the local 10 MB validation and all supported formats rather than silently changing behavior. Scanned multi-page PDFs may also approach the configured 300-second function duration because each page can require a Gemini OCR request.
+The local API supports files up to 10 MB, but Vercel Functions currently limit request and response bodies to 4.5 MB. Files larger than 4.5 MB will be rejected by Vercel before Flask can process them. Scanned multi-page PDFs are rendered in memory and OCRed page by page. The application prefers Tesseract, with Gemini used only when configured and local OCR is unavailable. Vercel does not provide a system Tesseract binary by default, so a deployment that needs provider-independent OCR must supply a compatible binary and set `TESSERACT_CMD`.
 
 ## Roadmap
 
@@ -151,7 +154,7 @@ The local API supports files up to 10 MB, but Vercel Functions currently limit r
 
 ## Document processing
 
-The Phase 3 API accepts PDF, JPG, JPEG, and PNG notice files up to 10 MB at `POST /api/v1/summarize` using multipart form field `file`. It extracts native PDF text with PyMuPDF, uses Gemini vision OCR for scanned PDFs and images, then returns a structured Gemini summary. A server-only `GEMINI_API_KEY` is required. No Supabase integration, API authentication, or webhooks are included.
+The API accepts PDF, JPG, JPEG, and PNG notice files up to 10 MB at `POST /api/v1/summarize` using multipart form field `file`. It extracts native PDF text with PyMuPDF, prefers Tesseract OCR for scanned PDFs and images, and uses Gemini vision OCR only as an optional fallback. If OCR fails, it returns a clear error and does not generate a summary from missing text. Gemini remains optional for local extractive summarisation. `GET /api/health/ocr` reports only whether Tesseract and English language data are available; it never returns executable paths or environment values. No Supabase integration, API authentication, or webhooks are included.
 
 ## Current scope
 

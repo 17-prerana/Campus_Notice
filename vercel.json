@@ -8,7 +8,7 @@
     "api/index.py": {
       "maxDuration": 300,
       "includeFiles": "backend/**",
-      "excludeFiles": "{backend/tests/**,backend/scripts/**,database/**,frontend/**,**/__pycache__/**}"
+      "excludeFiles": "{backend/tests/**,backend/scripts/**,database/**,frontend/**,**/__pycache__/**,backend/venv/**,backend/.venv/**}"
     }
   },
   "rewrites": [
