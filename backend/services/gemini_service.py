@@ -65,6 +65,7 @@ SUMMARY_SCHEMA: dict[str, Any] = {
     'properties': {
         'notice_title': {'type': 'STRING'},
         'short_summary': {'type': 'STRING'},
+        'important_announcements': {'type': 'ARRAY', 'items': {'type': 'STRING'}},
         'detailed_summary': {'type': 'STRING'},
         'important_dates': {'type': 'ARRAY', 'items': {'type': 'STRING'}},
         'event_dates': {'type': 'ARRAY', 'items': {'type': 'STRING'}},
@@ -72,18 +73,24 @@ SUMMARY_SCHEMA: dict[str, Any] = {
         'department': {'type': 'STRING'},
         'venue': {'type': 'STRING'},
         'required_documents': {'type': 'ARRAY', 'items': {'type': 'STRING'}},
+        'fees': {'type': 'STRING'},
         'contact_information': {'type': 'STRING'},
         'urgency': {'type': 'STRING', 'enum': ['High', 'Medium', 'Low']},
         'action_items': {'type': 'ARRAY', 'items': {'type': 'STRING'}},
         'important_instructions': {'type': 'ARRAY', 'items': {'type': 'STRING'}},
         'source_information': {'type': 'STRING'},
         'uncertainty_warnings': {'type': 'ARRAY', 'items': {'type': 'STRING'}},
+        'deadlines': {'type': 'ARRAY', 'items': {'type': 'OBJECT', 'properties': {
+            'title': {'type': 'STRING'}, 'date': {'type': 'STRING'},
+            'description': {'type': 'STRING'}, 'source_page': {'type': 'INTEGER'},
+            'status': {'type': 'STRING', 'enum': ['upcoming', 'passed', 'unknown']},
+        }, 'required': ['title', 'date', 'description', 'source_page', 'status']}},
     },
     'required': [
-        'notice_title', 'short_summary', 'detailed_summary', 'important_dates',
+        'notice_title', 'short_summary', 'important_announcements', 'detailed_summary', 'important_dates',
         'event_dates', 'target_audience', 'department', 'venue',
-        'required_documents', 'contact_information', 'urgency', 'action_items',
-        'important_instructions', 'source_information', 'uncertainty_warnings',
+        'required_documents', 'fees', 'contact_information', 'urgency', 'action_items',
+        'important_instructions', 'source_information', 'uncertainty_warnings', 'deadlines',
     ],
 }
 
@@ -142,6 +149,7 @@ Return JSON matching the requested schema. Never invent dates, deadlines, names,
 Use "Not specified in the notice" when a scalar field is absent, and [] when an array field has no supported entries.
 Urgency must be High, Medium, or Low; use Low when no urgency evidence is stated.
 Include source_information exactly as provided. Include all provided uncertainty warnings and add warnings only for genuine ambiguities.
+For deadlines, include only explicit dates from the notice. Preserve exact date text and the source page number from [Page N] markers. Use an empty array when no date is stated.
 
 SOURCE INFORMATION: {source_information}
 KNOWN WARNINGS: {json.dumps(warnings)}
@@ -166,6 +174,22 @@ NOTICE TEXT:
             raise self._request_error(error, 'summarisation') from error
         logger.info('Gemini summarisation request completed: model=%s', self.model)
         return _normalise_summary(payload, source_information, warnings)
+
+    def answer_notice_question(self, question: str, extracted_text: str, history: list[dict[str, str]] | None = None) -> str:
+        """Answer only from the current notice, retaining a small conversation context."""
+        safe_history = history[-6:] if isinstance(history, list) else []
+        prompt = f'''Answer the student's question using only the notice text below. Never guess or use outside knowledge. If the answer is absent, say exactly that it is not mentioned in the notice. Keep the answer concise and include [Page N] references when supported by the source markers.\n\nConversation context: {json.dumps(safe_history)}\nQuestion: {question}\nNOTICE TEXT:\n{extracted_text}'''
+        try:
+            response = self._generate_content(prompt, 'chat')
+            answer = (response.text or '').strip()
+        except GeminiServiceError:
+            raise
+        except Exception as error:
+            self._log_request_error('chat', error)
+            raise self._request_error(error, 'chat') from error
+        if not answer:
+            raise GeminiInvalidResponseError('Gemini returned an empty answer.')
+        return answer
 
     def _generate_content(self, contents: Any, operation: str, **kwargs: Any) -> Any:
         """Call verified models only while the operation budget can contain a request."""
@@ -321,10 +345,37 @@ def _normalise_summary(payload: Any, source_information: str, warnings: list[str
         value = payload.get(name)
         return [item.strip() for item in value if isinstance(item, str) and item.strip()] if isinstance(value, list) else []
 
+    def deadlines() -> list[dict[str, Any]]:
+        value = payload.get('deadlines')
+        if not isinstance(value, list):
+            return []
+        normalized = []
+        seen = set()
+        for item in value:
+            if not isinstance(item, dict):
+                continue
+            title = item.get('title') if isinstance(item.get('title'), str) else 'Deadline'
+            date = item.get('date') if isinstance(item.get('date'), str) else ''
+            description = item.get('description') if isinstance(item.get('description'), str) else ''
+            page = item.get('source_page')
+            if not date.strip() or not description.strip():
+                continue
+            try:
+                page = max(1, int(page))
+            except (TypeError, ValueError):
+                page = None
+            key = (date.strip().lower(), description.strip().lower(), page)
+            status = item.get('status') if item.get('status') in {'upcoming', 'passed', 'unknown'} else 'unknown'
+            if key not in seen:
+                normalized.append({'title': title.strip() or 'Deadline', 'date': date.strip(), 'description': description.strip(), 'source_page': page, 'status': status})
+                seen.add(key)
+        return normalized
+
     urgency = payload.get('urgency')
     return {
         'notice_title': text('notice_title'),
         'short_summary': text('short_summary'),
+        'important_announcements': text_list('important_announcements'),
         'detailed_summary': text('detailed_summary'),
         'important_dates': text_list('important_dates'),
         'event_dates': text_list('event_dates'),
@@ -332,10 +383,12 @@ def _normalise_summary(payload: Any, source_information: str, warnings: list[str
         'department': text('department'),
         'venue': text('venue'),
         'required_documents': text_list('required_documents'),
+        'fees': text('fees'),
         'contact_information': text('contact_information'),
         'urgency': urgency if urgency in {'High', 'Medium', 'Low'} else 'Low',
         'action_items': text_list('action_items'),
         'important_instructions': text_list('important_instructions'),
         'source_information': source_information,
         'uncertainty_warnings': list(dict.fromkeys(warnings + text_list('uncertainty_warnings'))),
+        'deadlines': deadlines(),
     }

@@ -3,6 +3,8 @@
 import re
 from collections import Counter
 
+from services.notice_details import extract_deadlines
+
 
 NOT_MENTIONED = 'Not mentioned in the notice'
 _DATE_PATTERN = re.compile(
@@ -40,6 +42,7 @@ def summarize_notice(text: str, source_information: str, warnings: list[str]) ->
 
     return {
         'short_summary': ' '.join(short_sentences),
+        'important_announcements': detailed_sentences[:3],
         'detailed_summary': ' '.join(detailed_sentences),
         'important_dates': metadata['important_dates'],
         'target_audience': metadata['target_audience'],
@@ -54,6 +57,8 @@ def summarize_notice(text: str, source_information: str, warnings: list[str]) ->
         'venue': metadata['venue'],
         'required_documents': metadata['required_documents'],
         'contact_information': metadata['contact_information'],
+        'fees': next((sentence for sentence in sentences if any(word in sentence.lower() for word in ('fee', 'fees', 'payment', 'pay ₹', 'pay rs', 'amount'))), NOT_MENTIONED),
+        'deadlines': extract_deadlines(text),
     }
 
 

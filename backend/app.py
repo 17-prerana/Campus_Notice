@@ -10,6 +10,7 @@ from werkzeug.exceptions import HTTPException
 from config import Config
 from routes.health import health_bp
 from routes.summarize import summarize_bp
+from routes.chat import chat_bp
 from services.file_validation import MAX_FILE_SIZE
 
 
@@ -39,6 +40,7 @@ def create_app() -> Flask:
 
     flask_app.register_blueprint(health_bp)
     flask_app.register_blueprint(summarize_bp)
+    flask_app.register_blueprint(chat_bp)
     register_error_handlers(flask_app)
     return flask_app
 

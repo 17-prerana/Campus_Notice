@@ -1,6 +1,6 @@
-# College Notice and Circular Summarisation Assistant
+# College Notice Assistant
 
-A Phase 1 foundation for a college dashboard that will help students and staff upload notices and circulars, extract their contents, and receive clear AI-generated summaries.
+An AI-powered college notice workspace that extracts text from PDFs and images, produces grounded structured summaries, surfaces explicit deadlines, and lets students ask questions about the currently processed notice.
 
 ## Problem statement
 
@@ -143,19 +143,42 @@ Gemini calls use one initial request plus at most two retries for 429, 500, 502,
 
 The local API supports files up to 10 MB, but Vercel Functions currently limit request and response bodies to 4.5 MB. Files larger than 4.5 MB will be rejected by Vercel before Flask can process them. Scanned multi-page PDFs are rendered in memory and OCRed page by page. The application prefers Tesseract, with Gemini used only when configured and local OCR is unavailable. Vercel does not provide a system Tesseract binary by default, so a deployment that needs provider-independent OCR must supply a compatible binary and set `TESSERACT_CMD`.
 
-## Roadmap
+## Main features
 
-1. Add secure PDF upload and storage.
-2. Extract PDF text with PyMuPDF.
-3. Add Gemini-based summaries, key dates, and action items.
-4. Persist notices and summaries in Supabase.
-5. Add authentication, search, and filtering.
-6. Add tests, production monitoring, and refined deployment configuration.
+- PDF, JPG, JPEG, and PNG uploads with size/signature validation.
+- Page-ordered extraction for text PDFs, scanned PDFs, mixed PDFs, and images.
+- Tesseract OCR with configured Gemini vision fallback; Gemini model selection remains environment-driven.
+- Structured summaries covering overview, announcements, dates, eligibility, documents, fees when stated, actions, contacts, warnings, and source information.
+- Explicit deadline/event extraction with source pages and upcoming/passed status where the date can be parsed.
+- Grounded “Chat with this notice” answers with page references and safe missing-context handling.
+- Browser-local notice history with search, category filters, saved summaries, and clear empty/loading/error states.
+
+## API endpoints
+
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| GET | `/api/health` | API liveness |
+| GET | `/api/health/ocr` | Safe OCR capability diagnostic |
+| POST | `/api/v1/summarize` | Multipart `file` upload and structured summary |
+| POST | `/api/v1/chat` | JSON `{ question, document_text, history }` grounded chat |
 
 ## Document processing
 
 The API accepts PDF, JPG, JPEG, and PNG notice files up to 10 MB at `POST /api/v1/summarize` using multipart form field `file`. It extracts native PDF text with PyMuPDF, prefers Tesseract OCR for scanned PDFs and images, and uses Gemini vision OCR only as an optional fallback. If OCR fails, it returns a clear error and does not generate a summary from missing text. Gemini remains optional for local extractive summarisation. `GET /api/health/ocr` reports only whether Tesseract and English language data are available; it never returns executable paths or environment values. No Supabase integration, API authentication, or webhooks are included.
 
-## Current scope
+## Known limitations
 
-The dashboard supports document selection, upload progress, extraction, structured summaries, retry messages, and empty states. Supabase persistence, authentication, webhooks, and deployment configuration remain out of scope.
+Notice history is intentionally browser-local because the existing architecture has no authenticated persistence layer; clearing browser storage removes it. Chat context is supplied by the current browser result and is not a cross-user document store. Reminder metadata is prepared, but the application does not send notifications. Vercel request-body limits still apply to uploads, and scans over the configured page/time limits are rejected safely.
+
+## Testing
+
+```powershell
+cd backend
+python -m pytest tests -q
+cd ..\ocr-service
+python -m pytest tests -q
+cd ..\frontend
+npm.cmd run build
+```
+
+The OCR suite is run from `ocr-service` because its tests intentionally import the local `server` module. Running both suites from the repository root is not supported by that existing import layout.

@@ -48,6 +48,14 @@ export function getHealthStatus() {
   return apiRequest('/api/health')
 }
 
+export function chatWithNotice(question, documentText, history = []) {
+  return apiRequest('/api/v1/chat', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ question, document_text: documentText, history }),
+  })
+}
+
 /** Upload one document and report browser upload progress before server processing begins. */
 export function summarizeDocument(file, onProgress) {
   return new Promise((resolve, reject) => {

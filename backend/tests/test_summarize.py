@@ -23,6 +23,7 @@ from services.gemini_service import (
     GeminiServiceUnavailableError,
 )
 from services.local_summarizer import NOT_MENTIONED, summarize_notice as summarize_locally
+from services.notice_details import extract_deadlines
 
 
 def text_pdf_bytes() -> bytes:
@@ -74,6 +75,21 @@ class SummarizeRouteTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json['status'], 'healthy')
         self.assertTrue(response.json['success'])
+
+    def test_deadline_metadata_preserves_page_reference(self):
+        deadlines = extract_deadlines('[Page 1]\nRegister by 15 December 2026.\n[Page 2]\nThe seminar is held on 20 December 2026.')
+        self.assertEqual(deadlines[0]['date'], '15 December 2026')
+        self.assertEqual(deadlines[0]['source_page'], 1)
+        self.assertEqual(deadlines[1]['source_page'], 2)
+
+    @patch('routes.chat.GeminiService')
+    def test_chat_requires_context_and_returns_grounded_answer(self, gemini_class):
+        missing = self.client.post('/api/v1/chat', json={'question': 'When is the deadline?'})
+        self.assertEqual(missing.status_code, 400)
+        gemini_class.return_value.answer_notice_question.return_value = 'Register by 15 December 2026. [Page 1]'
+        response = self.client.post('/api/v1/chat', json={'question': 'When is the deadline?', 'document_text': '[Page 1]\nRegister by 15 December 2026.'})
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('[Page 1]', response.json['answer'])
 
     @patch('routes.health.get_tesseract_diagnostic', return_value={'available': False, 'version': None, 'languages': [], 'message': 'Tesseract OCR is not available in this runtime.'})
     def test_ocr_health_check_is_safe_when_binary_is_missing(self, _diagnostic):
