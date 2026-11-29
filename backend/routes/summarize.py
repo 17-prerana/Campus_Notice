@@ -2,12 +2,13 @@
 
 import tempfile
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 from flask import Blueprint, current_app, jsonify, request
 from werkzeug.utils import secure_filename
 
-from services.document_processor import DocumentExtractionError, extract_document_text, extract_pdf_direct_text
+from services.document_processor import DocumentExtractionError, extract_document_text, extract_local_image_text, extract_pdf_direct_text, extract_pdf_page_texts, prepare_image_for_ocr
 from services.file_validation import FileTooLargeError, UnsupportedFileTypeError, UploadValidationError, validate_upload
 from services.gemini_service import (
     GeminiService,
@@ -24,6 +25,7 @@ summarize_bp = Blueprint('summarize', __name__)
 def summarize_document():
     """Validate, extract, and summarise one supported college-notice document."""
     started_at = time.monotonic()
+    timings: dict[str, float] = {}
     upload = request.files.get('file')
     if upload is None or not upload.filename:
         return _error('A document file is required.', 400)
@@ -33,8 +35,12 @@ def summarize_document():
         return _error('The uploaded file name is invalid.', 400)
 
     try:
+        read_started = time.monotonic()
         data = upload.read()
+        timings['upload_read'] = (time.monotonic() - read_started) * 1000
+        validation_started = time.monotonic()
         validated = validate_upload(filename, data)
+        timings['upload_validation'] = (time.monotonic() - validation_started) * 1000
         current_app.logger.info(
             'Upload received: filename=%s file_type=%s size_bytes=%d',
             filename, validated.file_type, len(data),
@@ -48,52 +54,78 @@ def summarize_document():
         if fallback_model:
             gemini_options['fallback_model'] = fallback_model
         gemini = None
-        with tempfile.TemporaryDirectory(prefix='college-notice-') as temporary_directory:
-            file_path = Path(temporary_directory, filename)
-            file_path.write_bytes(data)
+        summary = None
+        summary_mode = None
+        warning = None
+        file_context = tempfile.TemporaryDirectory(prefix='college-notice-') if validated.file_type == 'pdf' else nullcontext(None)
+        with file_context as temporary_directory:
+            file_path = Path(temporary_directory, filename) if temporary_directory else Path(filename)
+            if validated.file_type == 'pdf':
+                write_started = time.monotonic()
+                file_path.write_bytes(data)
+                timings['temporary_file_write'] = (time.monotonic() - write_started) * 1000
             current_app.logger.info('Document extraction started: filename=%s file_type=%s', filename, validated.file_type)
             if validated.file_type == 'pdf':
                 # This path is local and fast. Gemini is only constructed if
                 # the PDF really needs OCR, so a missing/provider-down Gemini
                 # service cannot block valid text-based PDFs.
-                extracted_text, source_information, warnings = extract_pdf_direct_text(file_path)
+                pdf_page_texts = extract_pdf_page_texts(file_path, timings)
+                extracted_text, source_information, warnings = extract_pdf_direct_text(file_path, timings, pdf_page_texts)
                 if not extracted_text and current_app.config['GEMINI_API_KEY']:
                     gemini = GeminiService(current_app.config['GEMINI_API_KEY'], current_app.config['GEMINI_MODEL'], **gemini_options)
                 if not extracted_text:
-                    extracted_text, source_information, warnings = extract_document_text(file_path, validated.file_type, validated.mime_type, gemini, started_at + current_app.config['DOCUMENT_PROCESSING_BUDGET_MS'] / 1000)
+                    extracted_text, source_information, warnings = extract_document_text(file_path, validated.file_type, validated.mime_type, gemini, started_at + current_app.config['DOCUMENT_PROCESSING_BUDGET_MS'] / 1000, timings, pdf_page_texts)
             else:
                 if current_app.config['GEMINI_API_KEY']:
                     gemini = GeminiService(current_app.config['GEMINI_API_KEY'], current_app.config['GEMINI_MODEL'], **gemini_options)
-                extracted_text, source_information, warnings = extract_document_text(
-                    file_path, validated.file_type, validated.mime_type, gemini,
-                    started_at + current_app.config['DOCUMENT_PROCESSING_BUDGET_MS'] / 1000,
+                local_text, local_source, local_warnings = extract_local_image_text(
+                    file_path, started_at + current_app.config['DOCUMENT_PROCESSING_BUDGET_MS'] / 1000, timings, data,
                 )
-        current_app.logger.info(
-            'Document extraction completed: filename=%s duration_seconds=%.3f',
-            filename, time.monotonic() - started_at,
-        )
-        current_app.logger.info('Gemini summarisation started: filename=%s', filename)
+                if local_text:
+                    extracted_text, source_information, warnings = local_text, local_source, local_warnings
+                elif gemini is not None:
+                    preprocessing_started = time.monotonic()
+                    prepared_image, prepared_mime = prepare_image_for_ocr(data, validated.mime_type)
+                    timings['image_preprocessing'] = (time.monotonic() - preprocessing_started) * 1000
+                    started = time.monotonic()
+                    extracted_text, summary = gemini.summarize_image_notice(prepared_image, prepared_mime, filename)
+                    timings['image_gemini_combined'] = (time.monotonic() - started) * 1000
+                    timings['summary_generation'] = timings['image_gemini_combined']
+                    source_information, warnings = 'Text extracted and summarised directly from the uploaded image.', []
+                    summary_mode = 'ai'
+                else:
+                    error = DocumentExtractionError('The image could not be read by OCR. Install/configure Tesseract or configure Gemini OCR.')
+                    error.error_code = 'ocr_failure'
+                    raise error
+        current_app.logger.info('Document extraction completed: filename=%s duration_seconds=%.3f timings_ms=%s', filename, time.monotonic() - started_at, _rounded_timings(timings))
         if not extracted_text.strip():
             raise DocumentExtractionError('No readable text was found in this document.')
-        try:
-            if gemini is None:
-                if not current_app.config['GEMINI_API_KEY']:
-                    raise GeminiServiceUnavailableError('Gemini is not configured; using local summary.')
-                gemini = GeminiService(current_app.config['GEMINI_API_KEY'], current_app.config['GEMINI_MODEL'], **gemini_options)
-            summary = gemini.summarize_notice(extracted_text, source_information, warnings)
-            summary_mode = 'ai'
-            warning = None
-        except GeminiServiceError:
-            # Any valid extracted text can be summarized deterministically.
-            # OCR failures happen before this block and remain OCR errors.
-            summary = summarize_locally(extracted_text, source_information, warnings)
-            summary_mode = 'local'
-            warning = 'AI summarisation is temporarily unavailable; a local extractive summary was generated.'
-            current_app.logger.warning('AI summarisation unavailable; local summary returned: filename=%s', filename)
-        current_app.logger.info(
-            'Gemini summarisation completed: filename=%s total_duration_seconds=%.3f',
-            filename, time.monotonic() - started_at,
-        )
+        if summary is None:
+            summary_started = time.monotonic()
+            current_app.logger.info('Gemini summarisation started: filename=%s', filename)
+            try:
+                if gemini is None:
+                    if not current_app.config['GEMINI_API_KEY']:
+                        raise GeminiServiceUnavailableError('Gemini is not configured; using local summary.')
+                    gemini = GeminiService(current_app.config['GEMINI_API_KEY'], current_app.config['GEMINI_MODEL'], **gemini_options)
+                summary = gemini.summarize_notice(extracted_text, source_information, warnings)
+                summary_mode = 'ai'
+                warning = None
+            except GeminiServiceError:
+                # Any valid extracted text can be summarized deterministically.
+                # OCR failures happen before this block and remain OCR errors.
+                summary = summarize_locally(extracted_text, source_information, warnings)
+                summary_mode = 'local'
+                warning = 'AI summarisation is temporarily unavailable; a local extractive summary was generated.'
+                current_app.logger.warning('AI summarisation unavailable; local summary returned: filename=%s', filename)
+            timings['summary_generation'] = (time.monotonic() - summary_started) * 1000
+            current_app.logger.info(
+                'Gemini summarisation completed: filename=%s duration_seconds=%.3f total_duration_seconds=%.3f timings_ms=%s',
+                filename, time.monotonic() - summary_started, time.monotonic() - started_at, _rounded_timings(timings),
+            )
+        else:
+            current_app.logger.info('Gemini image OCR+summarisation completed: filename=%s timings_ms=%s', filename, _rounded_timings(timings))
+        timings['total_request'] = (time.monotonic() - started_at) * 1000
     except FileTooLargeError as error:
         return _error(str(error), 413)
     except UnsupportedFileTypeError as error:
@@ -130,6 +162,7 @@ def summarize_document():
         'extracted_text': extracted_text,
         'summary': summary,
         'summary_mode': summary_mode,
+        'timings_ms': _rounded_timings(timings),
         **({'warning': warning} if warning else {}),
     }), 200
 
@@ -152,3 +185,7 @@ def _error(message: str, status_code: int, error_code: str | None = None):
         elif 'summaris' in message.lower() or 'summary' in message.lower():
             error_code = 'summarization_failure'
     return jsonify({'success': False, 'message': message, 'error_code': error_code, 'status': 'error'}), status_code
+
+
+def _rounded_timings(timings: dict[str, float]) -> dict[str, int]:
+    return {name: round(max(value, 0.0), 2) for name, value in timings.items()}

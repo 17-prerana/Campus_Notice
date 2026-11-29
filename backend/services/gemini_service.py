@@ -1,9 +1,11 @@
+
 """Gemini OCR and structured notice summarisation service."""
 
 import json
 import logging
 import random
 import time
+from copy import deepcopy
 from typing import Any
 
 import httpx
@@ -94,6 +96,10 @@ SUMMARY_SCHEMA: dict[str, Any] = {
     ],
 }
 
+IMAGE_SUMMARY_SCHEMA: dict[str, Any] = deepcopy(SUMMARY_SCHEMA)
+IMAGE_SUMMARY_SCHEMA['properties']['extracted_text'] = {'type': 'STRING'}
+IMAGE_SUMMARY_SCHEMA['required'] = [*SUMMARY_SCHEMA['required'], 'extracted_text']
+
 
 class GeminiService:
     """Uses the official Google GenAI SDK while keeping credentials server-side."""
@@ -175,6 +181,47 @@ NOTICE TEXT:
         logger.info('Gemini summarisation request completed: model=%s', self.model)
         return _normalise_summary(payload, source_information, warnings)
 
+    def summarize_image_notice(self, image_data: bytes, mime_type: str, source_label: str) -> tuple[str, dict[str, Any]]:
+        """Extract and structure an image notice in one grounded multimodal call."""
+        prompt = f'''Read this college notice image and return JSON matching the requested schema.
+Extract all readable notice text into extracted_text, preserving wording, dates, names, numbers, and line order.
+Treat this image as Page 1 and include [Page 1] in extracted_text so explicit deadlines can cite source_page 1.
+Do not infer or invent missing information. If a region is unclear, mark it as [unclear] or [unreadable] in extracted_text and add a concise uncertainty warning.
+Use "Not specified in the notice" for absent scalar fields and [] for absent arrays.
+Include explicit announcements, deadlines, event dates, fees, actions, required documents, instructions, contacts, and warnings only when supported by the image.
+For deadlines, preserve exact date text and use source_page 1. Use an empty array when no explicit date is visible.
+The source label is {source_label}.'''
+        started = time.monotonic()
+        try:
+            logger.info('Gemini image OCR+summarisation request started: model=%s', self.model)
+            response = self._generate_content(
+                [prompt, types.Part.from_bytes(data=image_data, mime_type=mime_type)],
+                'image summarisation',
+                config=types.GenerateContentConfig(
+                    response_mime_type='application/json',
+                    response_schema=IMAGE_SUMMARY_SCHEMA,
+                ),
+            )
+            payload = json.loads((response.text or '').strip())
+            extracted_text = payload.get('extracted_text') if isinstance(payload, dict) else None
+            if not isinstance(extracted_text, str) or not extracted_text.strip():
+                raise GeminiInvalidResponseError('Gemini image processing returned no readable text.')
+        except (json.JSONDecodeError, TypeError, ValueError) as error:
+            self._log_request_error('image summarisation response parsing', error)
+            invalid = GeminiInvalidResponseError('Gemini returned an invalid image summary response.')
+            invalid.error_code = 'ocr_failure'
+            raise invalid from error
+        except GeminiServiceError as error:
+            error.error_code = 'ocr_failure'
+            raise
+        except Exception as error:
+            self._log_request_error('image summarisation', error)
+            mapped = self._request_error(error, 'image summarisation')
+            mapped.error_code = 'ocr_failure'
+            raise mapped from error
+        logger.info('Gemini image OCR+summarisation request completed: model=%s duration_ms=%.2f', self.model, (time.monotonic() - started) * 1000)
+        return extracted_text.strip(), _normalise_summary(payload, 'Text extracted and summarised directly from the uploaded image.', [])
+
     def answer_notice_question(self, question: str, extracted_text: str, history: list[dict[str, str]] | None = None) -> str:
         """Answer only from the current notice, retaining a small conversation context."""
         safe_history = history[-6:] if isinstance(history, list) else []
@@ -195,18 +242,41 @@ NOTICE TEXT:
         """Call verified models only while the operation budget can contain a request."""
         deadline = time.monotonic() + (self.total_budget_ms / 1000)
         models = [self.model]
-        if self.fallback_model and self.fallback_model != self.model:
-            verified = self._verified_fallback_model(deadline)
-            if verified:
-                models.append(verified)
         last_error: GeminiServiceError | None = None
-        for model in models:
-            for attempt in range(self.retry_attempts + 1):
+        for model_index, model in enumerate(models):
+            # OCR is page-scoped: retrying a failed page before trying the
+            # configured fallback can add another full provider timeout for
+            # every scanned page. Summary requests retain the configured retry.
+            attempts = 0 if operation == 'OCR' else self.retry_attempts
+            for attempt in range(attempts + 1):
                 if time.monotonic() + (self.timeout_ms / 1000) > deadline:
                     break
                 try:
                     logger.info('Gemini %s request started: model=%s attempt=%d', operation, model, attempt + 1)
-                    return self.client.models.generate_content(model=model, contents=contents, **kwargs)
+
+                    # Measure the real time spent waiting for the Gemini SDK.
+                    request_started = time.monotonic()
+                    try:
+                        response = self.client.models.generate_content(
+                            model=model, contents=contents, **kwargs
+                        )
+                    except Exception:
+                        logger.error(
+                            'Gemini %s SDK request failed: model=%s duration_seconds=%.2f',
+                            operation,
+                            model,
+                            time.monotonic() - request_started,
+                        )
+                        raise
+
+                    logger.info(
+                        'Gemini %s SDK request completed: model=%s duration_seconds=%.2f',
+                        operation,
+                        model,
+                        time.monotonic() - request_started,
+                    )
+                    return response
+
                 except Exception as error:
                     self._log_request_error(operation, error)
                     mapped = self._request_error(error, operation)
@@ -214,7 +284,7 @@ NOTICE TEXT:
                         mapped.error_code = 'ocr_failure'
                     last_error = mapped
                     status = _provider_status_code(error)
-                    if not _is_retryable_status(status) or attempt >= self.retry_attempts:
+                    if not _is_retryable_status(status) or attempt >= attempts:
                         break
                     delay = _retry_delay(attempt, error)
                     if time.monotonic() + delay + (self.timeout_ms / 1000) > deadline:
@@ -224,24 +294,15 @@ NOTICE TEXT:
             if last_error and not _can_fallback(last_error):
                 raise last_error
             if last_error:
-                logger.warning('Gemini %s primary model failed; trying verified fallback if available', operation)
+                # Try the fallback only after the primary has failed. The
+                # actual request verifies both model availability and support
+                # for this operation's content (including image input); a
+                # separate models.list call is not a reliable capability test
+                # and used to consume most of the OCR budget.
+                if model_index == 0 and self.fallback_model and self.fallback_model != self.model:
+                    models.append(self.fallback_model)
+                    logger.warning('Gemini %s primary model failed; trying configured fallback', operation)
         raise last_error or GeminiServiceUnavailableError(f'Gemini {operation} is currently unavailable.')
-
-    def _verified_fallback_model(self, deadline: float) -> str | None:
-        """Verify the configured fallback supports generateContent for this key."""
-        if time.monotonic() + (self.timeout_ms / 1000) > deadline:
-            return None
-        try:
-            for model in self.client.models.list():
-                name = str(getattr(model, 'name', '') or '')
-                short_name = name.rsplit('/', 1)[-1]
-                actions = getattr(model, 'supported_actions', None) or []
-                if short_name == self.fallback_model and 'generateContent' in actions:
-                    return short_name
-        except Exception as error:
-            # A failed verification must never turn into a guessed model call.
-            self._log_request_error('model verification', error)
-        return None
 
     @staticmethod
     def _request_error(error: Exception, operation: str) -> GeminiServiceError:
@@ -309,7 +370,9 @@ def _is_retryable_status(status_code: int | None) -> bool:
 
 
 def _can_fallback(error: GeminiServiceError) -> bool:
-    return error.status_code in {404, 429, 500, 502, 503}
+    # A timed-out primary model is exactly the case where the verified
+    # multimodal fallback is useful. It is still bounded by total_budget_ms.
+    return error.status_code in {404, 429, 500, 502, 503, 504}
 
 
 def _retry_delay(attempt: int, error: Exception) -> float:

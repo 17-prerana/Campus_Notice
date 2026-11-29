@@ -3,6 +3,7 @@
 import io
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -114,17 +115,20 @@ class SummarizeRouteTests(unittest.TestCase):
         self.assertEqual(response.json['summary_mode'], 'ai')
         self.assertNotIn('warning', response.json)
         gemini_class.assert_called_once_with(
-            'test-key', 'test-model', timeout_ms=20_000, retry_attempts=1, total_budget_ms=30_000,
+            'test-key', 'test-model', timeout_ms=20_000, retry_attempts=1, total_budget_ms=60_000,
+            fallback_model='gemini-3.5-flash-lite',
         )
 
-    @patch('routes.summarize.extract_document_text')
+    @patch('routes.summarize.extract_local_image_text')
     @patch('routes.summarize.GeminiService')
-    def test_jpg_jpeg_and_png_are_accepted(self, gemini_class, extract_text):
-        gemini_class.return_value.summarize_notice.return_value = SUMMARY
-        extract_text.return_value = ('Notice', 'OCR text.', [])
+    def test_jpg_jpeg_and_png_use_one_multimodal_summary_call(self, gemini_class, local_text):
+        gemini_class.return_value.summarize_image_notice.return_value = ('[Page 1]\nNotice', SUMMARY)
+        local_text.return_value = ('', '', [])
         for filename, data in [('notice.jpg', image_bytes('jpeg')), ('notice.jpeg', image_bytes('jpeg')), ('notice.png', image_bytes('png'))]:
             with self.subTest(filename=filename):
                 self.assertEqual(self.post_file(data, filename).status_code, 200)
+        self.assertEqual(gemini_class.return_value.summarize_image_notice.call_count, 3)
+        gemini_class.return_value.summarize_notice.assert_not_called()
 
     def test_unsupported_file_is_rejected(self):
         response = self.post_file(b'plain text', 'notice.txt')
@@ -224,6 +228,14 @@ class SummarizeRouteTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         gemini_class.assert_not_called()
 
+    @patch('routes.summarize.GeminiService')
+    def test_text_pdf_does_not_trigger_gemini_ocr(self, gemini_class):
+        gemini_class.return_value.summarize_notice.return_value = SUMMARY
+        response = self.post_file(text_pdf_bytes(), 'text-only.pdf')
+        self.assertEqual(response.status_code, 200)
+        gemini_class.return_value.extract_text_from_image.assert_not_called()
+        self.assertIn('timings_ms', response.json)
+
     @patch('routes.summarize.extract_document_text')
     @patch('routes.summarize.extract_pdf_direct_text')
     @patch('routes.summarize.GeminiService')
@@ -276,6 +288,28 @@ class DocumentExtractionTests(unittest.TestCase):
         finally:
             os.unlink(path)
 
+    @patch('services.document_processor._tesseract_bytes', side_effect=OcrUnavailableError('not installed'))
+    def test_standalone_image_reuses_supplied_bytes_for_gemini_fallback(self, _tesseract):
+        test_case = self
+
+        class FakeGemini:
+            def extract_text_from_image(self, image_data, mime_type, source):
+                test_case.assertEqual(image_data, b'raw-image')
+                test_case.assertEqual(mime_type, 'image/png')
+                test_case.assertEqual(source, 'notice.png')
+                return 'Image notice text.'
+
+        timings = {}
+        text, source, warnings = extract_document_text(
+            Path('notice.png'), 'image', 'image/png', FakeGemini(),
+            image_data=b'raw-image', timings=timings,
+        )
+        self.assertEqual(text, 'Image notice text.')
+        self.assertIn('Gemini vision OCR', source)
+        self.assertEqual(warnings, [])
+        self.assertIn('image_preprocessing', timings)
+        self.assertIn('gemini_ocr', timings)
+
     def test_mixed_pdf_does_not_use_direct_text_fast_path(self):
         document = fitz.open()
         page = document.new_page()
@@ -326,6 +360,62 @@ class DocumentExtractionTests(unittest.TestCase):
             self.assertIn('[Page 2]\nScanned page text.', text)
             self.assertIn('mixed 2-page PDF', source)
             self.assertTrue(warnings)
+        finally:
+            os.unlink(temporary_file.name)
+
+    @patch('services.document_processor._ensure_tesseract_available', side_effect=OcrUnavailableError('not installed'))
+    def test_mixed_pdf_reuses_supplied_embedded_text(self, _tesseract):
+        calls = []
+
+        class FakeGemini:
+            def extract_text_from_image(self, _image, _mime, source):
+                calls.append(source)
+                return 'Scanned page text.'
+
+        path = self.make_pdf(with_text=False)
+        try:
+            text, source, _warnings = extract_document_text(
+                Path(path), 'pdf', 'application/pdf', FakeGemini(),
+                pdf_page_texts=['Embedded page text.'],
+            )
+            self.assertIn('[Page 1]\nEmbedded page text.', text)
+            self.assertEqual(calls, [])
+            self.assertIn('directly', source)
+        finally:
+            os.unlink(path)
+
+    @patch('services.document_processor._ensure_tesseract_available', side_effect=OcrUnavailableError('not installed'))
+    def test_gemini_ocr_is_bounded_and_page_order_is_preserved(self, _tesseract):
+        active = 0
+        maximum = 0
+
+        class FakeGemini:
+            def extract_text_from_image(self, _image, _mime, source):
+                nonlocal active, maximum
+                active += 1
+                maximum = max(maximum, active)
+                time.sleep(0.03)
+                active -= 1
+                return f'OCR {source}'
+
+        document = fitz.open()
+        for _ in range(4):
+            document.new_page()
+        temporary_file = tempfile.NamedTemporaryFile(suffix='.pdf', delete=False)
+        temporary_file.write(document.tobytes())
+        temporary_file.close()
+        document.close()
+        try:
+            text, _source, _warnings = extract_document_text(
+                Path(temporary_file.name), 'pdf', 'application/pdf', FakeGemini(),
+            )
+            self.assertEqual(maximum, 2)
+            self.assertEqual(
+                [line for line in text.splitlines() if line.startswith('[Page ')],
+                ['[Page 1]', '[Page 2]', '[Page 3]', '[Page 4]'],
+            )
+            self.assertIn('page 1', text)
+            self.assertIn('page 4', text)
         finally:
             os.unlink(temporary_file.name)
 
@@ -409,6 +499,17 @@ class GeminiServiceTests(unittest.TestCase):
         self.assertEqual(result['notice_title'], 'Notice')
         self.assertEqual(service.client.models.generate_content.call_count, 1)
 
+    @patch('services.gemini_service.genai.Client')
+    def test_image_summary_extracts_text_and_structure_in_one_request(self, client_class):
+        service = GeminiService('test-key', 'primary')
+        service.client.models.generate_content.return_value = type(
+            'Response', (), {'text': '{"extracted_text":"[Page 1]\\nRegister by 20 December 2026."}'},
+        )()
+        extracted_text, summary = service.summarize_image_notice(b'image', 'image/png', 'notice.png')
+        self.assertIn('[Page 1]', extracted_text)
+        self.assertEqual(summary['source_information'], 'Text extracted and summarised directly from the uploaded image.')
+        self.assertEqual(service.client.models.generate_content.call_count, 1)
+
     @patch('services.gemini_service.time.sleep')
     @patch('services.gemini_service.genai.Client')
     def test_primary_503_retries_then_succeeds(self, client_class, sleep):
@@ -481,6 +582,17 @@ class GeminiServiceTests(unittest.TestCase):
         with self.assertRaises(GeminiServiceUnavailableError) as raised:
             service.extract_text_from_image(b'image', 'image/png', 'notice.png')
         self.assertEqual(raised.exception.error_code, 'ocr_failure')
+
+    @patch('services.gemini_service.time.sleep')
+    @patch('services.gemini_service.genai.Client')
+    def test_ocr_does_not_retry_before_using_fallback(self, client_class, sleep):
+        class ProviderError(Exception):
+            code = 503
+        service = GeminiService('test-key', 'primary', 'fallback')
+        service.client.models.generate_content.side_effect = [ProviderError(), self._summary_response()]
+        service.extract_text_from_image(b'image', 'image/png', 'notice.png')
+        self.assertEqual(service.client.models.generate_content.call_count, 2)
+        sleep.assert_not_called()
     @patch('services.gemini_service.genai.Client')
     def test_gemini_failures_are_logged_without_api_key(self, client_class):
         service = GeminiService('test-secret-key', 'test-model')
@@ -509,6 +621,20 @@ class GeminiServiceTests(unittest.TestCase):
 
         self.assertEqual(raised.exception.status_code, 504)
         self.assertEqual(str(raised.exception), 'Gemini summarisation timed out. Please try again.')
+
+    @patch('services.gemini_service.genai.Client')
+    def test_primary_timeout_uses_verified_fallback(self, client_class):
+        class ProviderTimeout(httpx.ReadTimeout):
+            pass
+
+        service = GeminiService('test-key', 'primary', 'fallback', total_budget_ms=60_000)
+        service.client.models.list.return_value = [self._model('fallback')]
+        service.client.models.generate_content.side_effect = [
+            ProviderTimeout('primary timed out'), self._summary_response(),
+        ]
+        result = service.summarize_notice('notice text', 'direct extraction', [])
+        self.assertEqual(result['notice_title'], 'Notice')
+        self.assertEqual(service.client.models.generate_content.call_args_list[-1].kwargs['model'], 'fallback')
 
     def test_provider_errors_map_to_distinct_safe_statuses(self):
         class ProviderError(Exception):

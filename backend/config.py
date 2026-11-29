@@ -16,12 +16,16 @@ class Config:
     APP_ENV = os.getenv('APP_ENV', 'development').lower()
     IS_PRODUCTION = APP_ENV == 'production' or os.getenv('VERCEL') == '1'
     GEMINI_API_KEY = os.getenv('GEMINI_API_KEY')
-    GEMINI_MODEL = os.getenv('GEMINI_MODEL', 'gemini-3.8-flash')
-    GEMINI_FALLBACK_MODEL = os.getenv('GEMINI_FALLBACK_MODEL', '')
+    # 3.5 Flash-Lite is the dependable multimodal baseline. Keep the model
+    # configurable because model access is project/key dependent.
+    GEMINI_MODEL = os.getenv('GEMINI_MODEL', 'gemini-3.5-flash-lite')
+    GEMINI_FALLBACK_MODEL = os.getenv('GEMINI_FALLBACK_MODEL', 'gemini-3.5-flash-lite')
     # Keep provider work comfortably below the browser and serverless budgets.
     GEMINI_REQUEST_TIMEOUT_MS = 20_000
     GEMINI_RETRY_ATTEMPTS = 1
-    GEMINI_TOTAL_BUDGET_MS = 30_000
+    # A primary attempt plus fallback verification and one fallback attempt.
+    # The individual provider timeout remains 20 seconds.
+    GEMINI_TOTAL_BUDGET_MS = 60_000
     # Leave headroom below the Vercel function's 300-second maximum while
     # allowing scanned multipage PDFs to OCR one page at a time.
     DOCUMENT_PROCESSING_BUDGET_MS = 240_000

@@ -32,9 +32,16 @@ def create_app() -> Flask:
     # explicit frontend origin is configured, enable CORS for that origin;
     # leaving it unset must not prevent the API function from starting.
     if frontend_url:
+        cors_origins = frontend_url
+        if not flask_app.config['IS_PRODUCTION']:
+            cors_origins = list(dict.fromkeys([
+                frontend_url,
+                'http://localhost:5173',
+                'http://127.0.0.1:5173',
+            ]))
         CORS(
             flask_app,
-            resources={r'/api/*': {'origins': frontend_url}},
+            resources={r'/api/*': {'origins': cors_origins}},
             methods=['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
         )
 
