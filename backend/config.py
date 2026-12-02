@@ -39,10 +39,13 @@ class Config:
     SUPABASE_URL = os.getenv('SUPABASE_URL')
     # Publishable/anon key is used only by the backend's Supabase Auth user
     # verification client. It is never exposed through frontend configuration.
-    SUPABASE_ANON_KEY = os.getenv('SUPABASE_ANON_KEY')
+    # Supabase renamed the dashboard's anon key to publishable key. Accept
+    # both names so existing deployments and new production projects work.
+    SUPABASE_ANON_KEY = os.getenv('SUPABASE_ANON_KEY') or os.getenv('SUPABASE_PUBLISHABLE_KEY')
     # Retained for future server-side database operations. Phase 2A does not
     # use this key and it must never be sent to the browser.
     SUPABASE_SECRET_KEY = os.getenv('SUPABASE_SECRET_KEY')
+    SUPABASE_SERVICE_ROLE_KEY = os.getenv('SUPABASE_SERVICE_ROLE_KEY')
     # Local development remains convenient. On Vercel, use the deployment
     # URL when FRONTEND_URL has not been configured explicitly; same-origin
     # requests do not need CORS, but this keeps cross-origin API calls from a

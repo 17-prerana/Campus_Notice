@@ -29,6 +29,14 @@ test('calendar draft API errors are surfaced to the persistence UI', async () =>
   try { await getCalendarDrafts(session); assert.fail('expected GET to reject') } catch (error) { assert.equal(error.message, 'Draft service unavailable.') } finally { globalThis.fetch = originalFetch }
 })
 
+test('Google Calendar status request failures are surfaced', async () => {
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async () => new Response(JSON.stringify({ message: 'Could not retrieve Google Calendar status.' }), { status: 500, headers: { 'Content-Type': 'application/json' } })
+  try {
+    await assert.rejects(() => getGoogleCalendarStatus({ access_token: 'session-token' }), /Could not retrieve Google Calendar status\./)
+  } finally { globalThis.fetch = originalFetch }
+})
+
 test('Google Calendar APIs use the authenticated bearer token', async () => {
   const originalFetch = globalThis.fetch
   const requests = []

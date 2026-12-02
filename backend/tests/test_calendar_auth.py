@@ -47,6 +47,13 @@ class CalendarAuthTests(unittest.TestCase):
         with self.assertRaises(SupabaseConfigurationError):
             get_supabase_settings({'SUPABASE_URL': 'https://project.supabase.co', 'SUPABASE_ANON_KEY': ''})
 
+    def test_supabase_publishable_key_is_accepted_for_auth(self):
+        settings = get_supabase_settings({
+            'SUPABASE_URL': 'https://project.supabase.co',
+            'SUPABASE_PUBLISHABLE_KEY': 'publishable-key',
+        })
+        self.assertEqual(settings.anon_key, 'publishable-key')
+
     @patch('services.calendar_auth.create_supabase_auth_client')
     def test_valid_token_returns_user_context(self, create_client):
         create_client.return_value = FakeAuthClient(SimpleNamespace(user=SimpleNamespace(id=USER_ID)))
@@ -126,18 +133,18 @@ class CalendarAuthTests(unittest.TestCase):
         response = create_app().test_client().get('/api/v1/calendar/drafts')
         self.assertEqual(response.status_code, 401)
 
-    @patch('routes.calendar.create_supabase_database_client')
+    @patch('routes.calendar.get_google_connection_status', return_value={'connected': True, 'sync_available': True})
     @patch('services.calendar_auth.create_supabase_auth_client')
-    def test_google_status_is_scoped_to_verified_user(self, create_auth, create_database):
+    def test_google_status_is_scoped_to_verified_user(self, create_auth, get_status):
         create_auth.return_value = FakeAuthClient(SimpleNamespace(user=SimpleNamespace(id=USER_ID)))
-        database = FakeQuery([{'connection_status': 'connected'}])
-        create_database.return_value = database
         response = create_app().test_client().get(
             '/api/v1/calendar/google/status',
             headers={'Authorization': 'Bearer valid-token'},
         )
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.get_json()['connected'])
+        get_status.assert_called_once()
+        assert get_status.call_args.args[1] == USER_ID
 
 
 if __name__ == '__main__':

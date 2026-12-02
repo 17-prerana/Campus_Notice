@@ -19,7 +19,7 @@ class SupabaseSettings:
 
 def get_supabase_settings(config) -> SupabaseSettings:
     url = (config.get('SUPABASE_URL') or '').strip()
-    anon_key = (config.get('SUPABASE_ANON_KEY') or '').strip()
+    anon_key = (config.get('SUPABASE_ANON_KEY') or config.get('SUPABASE_PUBLISHABLE_KEY') or '').strip()
     parsed = urlparse(url)
     valid_scheme = parsed.scheme == 'https' or (parsed.scheme == 'http' and parsed.hostname in {'localhost', '127.0.0.1'})
     if not url or not parsed.netloc or not valid_scheme or not anon_key:

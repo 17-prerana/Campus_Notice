@@ -11,6 +11,7 @@ from services.google_calendar_oauth import (
     save_google_connection,
     _google_event_body,
     sync_approved_events,
+    get_google_connection_status,
 )
 
 
@@ -108,6 +109,55 @@ def test_missing_supabase_credentials(config):
 
     with pytest.raises(GoogleOAuthError):
         disconnect_google_account(config, "supabase-user-123")
+
+
+def _status_client(connection_rows, token_rows):
+    client = MagicMock()
+    connection_query = MagicMock()
+    connection_query.select.return_value.eq.return_value.limit.return_value.execute.return_value.data = connection_rows
+    token_query = MagicMock()
+    token_query.select.return_value.eq.return_value.limit.return_value.execute.return_value.data = token_rows
+    client.table.side_effect = lambda name: connection_query if name == "calendar_connections" else token_query
+    return client
+
+
+@patch("services.google_calendar_oauth._google_credentials")
+@patch("services.google_calendar_oauth._decrypt_token", return_value="refresh-token")
+@patch("services.google_calendar_oauth._supabase_admin")
+def test_status_connected_uses_service_role_and_validates_token(mock_admin, decrypt, credentials, config):
+    mock_admin.return_value = _status_client(
+        [{"connection_status": "connected"}],
+        [{"encrypted_refresh_token": "encrypted"}],
+    )
+
+    assert get_google_connection_status(config, "user-a") == {"connected": True, "sync_available": True}
+    mock_admin.assert_called_once_with(config)
+    decrypt.assert_called_once_with(config, "encrypted")
+    credentials.assert_called_once_with(config, "refresh-token")
+
+
+@patch("services.google_calendar_oauth._supabase_admin")
+def test_status_disconnected_does_not_read_or_decrypt_token(mock_admin, config):
+    mock_admin.return_value = _status_client([{"connection_status": "disconnected"}], [])
+    assert get_google_connection_status(config, "user-a") == {"connected": False, "sync_available": False}
+
+
+@patch("services.google_calendar_oauth._google_credentials", side_effect=RuntimeError("invalid_grant"))
+@patch("services.google_calendar_oauth._decrypt_token", return_value="expired-refresh-token")
+@patch("services.google_calendar_oauth._supabase_admin")
+def test_status_expired_or_revoked_token_is_reported_disconnected(mock_admin, decrypt, credentials, config):
+    mock_admin.return_value = _status_client(
+        [{"connection_status": "connected"}],
+        [{"encrypted_refresh_token": "encrypted"}],
+    )
+    assert get_google_connection_status(config, "user-a") == {"connected": False, "sync_available": False}
+
+
+def test_status_missing_token_is_reported_disconnected(config):
+    with patch("services.google_calendar_oauth._supabase_admin", return_value=_status_client(
+        [{"connection_status": "connected"}], []
+    )):
+        assert get_google_connection_status(config, "user-a") == {"connected": False, "sync_available": False}
 
 
 def test_google_event_body_preserves_all_day_and_timezone():

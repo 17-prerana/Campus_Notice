@@ -193,6 +193,42 @@ def disconnect_google_account(config, user_id):
     }).execute()
 
 
+def get_google_connection_status(config, user_id):
+    """Read and validate one user's Google connection server-side.
+
+    Connection metadata and encrypted refresh tokens are deliberately read
+    with the service-role client. The caller's JWT is used only to establish
+    ``user_id`` in the route; it is never used to access token storage.
+    Invalid/revoked Google credentials are represented as disconnected rather
+    than leaking provider or decryption details to the browser.
+    """
+    client = _supabase_admin(config)
+    connection_response = (client.table("calendar_connections")
+                           .select("connection_status")
+                           .eq("user_id", user_id).limit(1).execute())
+    connection_rows = connection_response.data or []
+    if not connection_rows or connection_rows[0].get("connection_status") != "connected":
+        return {"connected": False, "sync_available": False}
+
+    token_response = (client.table("google_calendar_tokens")
+                      .select("encrypted_refresh_token")
+                      .eq("user_id", user_id).limit(1).execute())
+    token_rows = token_response.data or []
+    if not token_rows:
+        return {"connected": False, "sync_available": False}
+
+    try:
+        # Decrypting and refreshing catches malformed, rotated, or revoked
+        # credentials without ever returning the credential to the client.
+        refresh_token = _decrypt_token(config, token_rows[0]["encrypted_refresh_token"])
+        _google_credentials(config, refresh_token)
+    except Exception as error:
+        logging.info("Google Calendar connection unavailable: exception_type=%s", type(error).__name__)
+        return {"connected": False, "sync_available": False}
+
+    return {"connected": True, "sync_available": True}
+
+
 def sync_approved_events(config, user_id, event_ids=None):
     """Create approved drafts in the user's Google primary calendar.
 

@@ -22,6 +22,7 @@ from services.google_calendar_oauth import (
     exchange_authorization_code,
     save_google_connection,
     disconnect_google_account,
+    get_google_connection_status,
     sync_approved_events,
     GoogleCalendarSyncError,
 )
@@ -259,29 +260,9 @@ def google_connection_status():
     """Return Google Calendar connection status for the signed-in user."""
 
     try:
-        client = create_supabase_database_client(
-            current_app.config,
-            bearer_token()
-        )
-
-        response = (
-            client.table('calendar_connections')
-            .select('connection_status')
-            .eq('user_id', g.calendar_user['user_id'])
-            .limit(1)
-            .execute()
-        )
-
-        rows = response.data or []
-        connected = (
-            bool(rows)
-            and rows[0].get('connection_status') == 'connected'
-        )
-
         return jsonify({
             'success': True,
-            'connected': connected,
-            'sync_available': connected
+            **get_google_connection_status(current_app.config, g.calendar_user['user_id'])
         }), 200
 
     except Exception:
