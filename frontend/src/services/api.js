@@ -1,6 +1,6 @@
-const configuredApiBaseUrl = import.meta.env.VITE_API_BASE_URL?.trim()
+const configuredApiBaseUrl = import.meta.env?.VITE_API_BASE_URL?.trim()
 const isLocalApiUrl = configuredApiBaseUrl && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/?$/i.test(configuredApiBaseUrl)
-const API_BASE_URL = import.meta.env.PROD
+const API_BASE_URL = import.meta.env?.PROD
   ? (configuredApiBaseUrl && !isLocalApiUrl ? configuredApiBaseUrl.replace(/\/$/, '') : '')
   : (configuredApiBaseUrl || 'http://localhost:5000')
 const GENERIC_PROCESSING_ERROR = 'The document could not be processed.'
@@ -54,6 +54,47 @@ export function chatWithNotice(question, documentText, history = []) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ question, document_text: documentText, history }),
   })
+}
+
+export function extractCalendarEvents(summary, extractedText) {
+  return apiRequest('/api/v1/calendar/extract', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ summary, extracted_text: extractedText }),
+  })
+}
+
+async function calendarHeaders(session) {
+  if (!session?.access_token) throw new Error('Sign in to use persistent calendar features.')
+  return { 'Content-Type': 'application/json', Authorization: `Bearer ${session.access_token}` }
+}
+
+export async function getCalendarDrafts(session) {
+  return apiRequest('/api/v1/calendar/drafts', { headers: await calendarHeaders(session) })
+}
+
+export async function saveCalendarDrafts(session, events) {
+  return apiRequest('/api/v1/calendar/drafts', { method: 'PUT', headers: await calendarHeaders(session), body: JSON.stringify({ events }) })
+}
+
+export async function getGoogleCalendarStatus(session) {
+  return apiRequest('/api/v1/calendar/google/status', { headers: await calendarHeaders(session) })
+}
+
+export async function startGoogleCalendarConnection(session) {
+  return apiRequest('/api/v1/calendar/google/connect', { headers: await calendarHeaders(session) })
+}
+
+export async function disconnectGoogleCalendar(session) {
+  return apiRequest('/api/v1/calendar/google/disconnect', { method: 'POST', headers: await calendarHeaders(session) })
+}
+
+export async function syncApprovedCalendarEvents(session, eventIds) {
+  return apiRequest('/api/v1/calendar/google/sync', { method: 'POST', headers: await calendarHeaders(session), body: JSON.stringify({ event_ids: eventIds }) })
+}
+
+export function getCalendarStatus() {
+  return apiRequest('/api/v1/calendar/status')
 }
 
 /** Upload one document and report transport progress plus the known server stage. */

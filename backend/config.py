@@ -37,6 +37,11 @@ class Config:
     OCR_MAX_PAGES = 40
     OCR_MAX_PIXELS_PER_PAGE = 20_000_000
     SUPABASE_URL = os.getenv('SUPABASE_URL')
+    # Publishable/anon key is used only by the backend's Supabase Auth user
+    # verification client. It is never exposed through frontend configuration.
+    SUPABASE_ANON_KEY = os.getenv('SUPABASE_ANON_KEY')
+    # Retained for future server-side database operations. Phase 2A does not
+    # use this key and it must never be sent to the browser.
     SUPABASE_SECRET_KEY = os.getenv('SUPABASE_SECRET_KEY')
     # Local development remains convenient. On Vercel, use the deployment
     # URL when FRONTEND_URL has not been configured explicitly; same-origin
@@ -50,3 +55,19 @@ class Config:
     )
     MAX_CONTENT_LENGTH = 10 * 1024 * 1024
     JSON_SORT_KEYS = False
+
+    # Google Calendar OAuth
+    GOOGLE_CLIENT_ID = os.getenv('GOOGLE_CLIENT_ID')
+    GOOGLE_CLIENT_SECRET = os.getenv('GOOGLE_CLIENT_SECRET')
+    GOOGLE_REDIRECT_URI = os.getenv(
+        'GOOGLE_REDIRECT_URI',
+        'http://localhost:5000/api/v1/calendar/google/callback'
+    )
+
+    GOOGLE_TOKEN_ENCRYPTION_KEY = os.getenv('GOOGLE_TOKEN_ENCRYPTION_KEY')
+    CALENDAR_DEFAULT_TIME_ZONE = os.getenv(
+        'CALENDAR_DEFAULT_TIME_ZONE',
+        'Asia/Kolkata'
+    )
+
+    SECRET_KEY = os.getenv('FLASK_SECRET_KEY')

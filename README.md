@@ -66,8 +66,15 @@ Backend variables:
 | `TESSERACT_CMD` | Optional path to a Linux Tesseract executable. The executable and its native libraries must be bundled separately; `pytesseract` alone is not sufficient. |
 | `TESSDATA_PREFIX` | Optional path to the directory containing `eng.traineddata` and other Tesseract language files. |
 | `SUPABASE_URL` | Supabase project URL; required when database features are added. |
+| `SUPABASE_ANON_KEY` | Server-only Supabase Auth verification key used by protected calendar foundation routes. Never expose it through `VITE_*`. |
 | `SUPABASE_SECRET_KEY` | Server-only Supabase credential; do not expose it to the frontend. |
 | `FRONTEND_URL` | Allowed CORS origin, such as `http://localhost:5173`. |
+| `GOOGLE_CLIENT_ID` | Server-only Google OAuth client ID. |
+| `GOOGLE_CLIENT_SECRET` | Server-only Google OAuth client secret. |
+| `GOOGLE_REDIRECT_URI` | Exact Google OAuth callback URL, ending in `/api/v1/calendar/google/callback`. |
+| `GOOGLE_TOKEN_ENCRYPTION_KEY` | Server-only Fernet key used to encrypt stored Google refresh tokens. |
+| `FLASK_SECRET_KEY` | Server-only signing key for the expiring OAuth state. |
+| `CALENDAR_DEFAULT_TIME_ZONE` | IANA timezone for timed events without an explicit timezone; defaults to `Asia/Kolkata`. |
 
 Frontend variables:
 
@@ -161,14 +168,27 @@ The application validation limit is 10 MB, but Vercel Functions currently limit 
 | GET | `/api/health/ocr` | Safe OCR capability diagnostic |
 | POST | `/api/v1/summarize` | Multipart `file` upload and structured summary |
 | POST | `/api/v1/chat` | JSON `{ question, document_text, history }` grounded chat |
+| POST | `/api/v1/calendar/extract` | Extract conservative calendar review drafts from an existing summary and extracted text |
+| GET | `/api/v1/calendar/status` | Reports whether authenticated Google Calendar sync is available |
+| GET | `/api/v1/calendar/google/connect` | Start Google Calendar OAuth for the authenticated Supabase user |
+| GET | `/api/v1/calendar/google/callback` | Complete OAuth and persist the encrypted Google connection |
+| GET | `/api/v1/calendar/google/status` | Read the authenticated user's Google Calendar connection status |
+| POST | `/api/v1/calendar/google/disconnect` | Remove the authenticated user's Google Calendar connection |
+| POST | `/api/v1/calendar/google/sync` | Sync selected approved drafts to the user's primary Google Calendar |
 
 ## Document processing
 
-The API accepts PDF, JPG, JPEG, and PNG notice files up to 10 MB at `POST /api/v1/summarize` using multipart form field `file`. It extracts native PDF text with PyMuPDF, prefers Tesseract OCR for scanned PDFs and images, and uses Gemini vision OCR only as an optional fallback. If OCR fails, it returns a clear error and does not generate a summary from missing text. Gemini remains optional for local extractive summarisation. `GET /api/health/ocr` reports only whether Tesseract and English language data are available; it never returns executable paths or environment values. No Supabase integration, API authentication, or webhooks are included.
+The API accepts PDF, JPG, JPEG, and PNG notice files up to 10 MB at `POST /api/v1/summarize` using multipart form field `file`. It extracts native PDF text with PyMuPDF, prefers Tesseract OCR for scanned PDFs and images, and uses Gemini vision OCR only as an optional fallback. If OCR fails, it returns a clear error and does not generate a summary from missing text. Gemini remains optional for local extractive summarisation. `GET /api/health/ocr` reports only whether Tesseract and English language data are available; it never returns executable paths or environment values. Supabase Auth protects calendar draft and Google Calendar routes. Google OAuth connection and approved-event synchronization are implemented; live Google account testing still requires configured Google OAuth credentials and a deployed or local callback URL.
 
 ## Known limitations
 
-Notice history is intentionally browser-local because the existing architecture has no authenticated persistence layer; clearing browser storage removes it. Chat context is supplied by the current browser result and is not a cross-user document store. Reminder metadata is prepared, but the application does not send notifications. Vercel request-body limits still apply to uploads, and scans over the configured page/time limits are rejected safely.
+Notice history remains browser-local, while authenticated calendar review drafts are persisted per user through Supabase RLS. Chat context is supplied by the current browser result and is not a cross-user document store. Google Calendar synchronization sends only approved drafts, uses encrypted server-side refresh tokens, and targets the authenticated user's primary calendar. Reminder metadata is prepared, but the application does not send notifications. Vercel request-body limits still apply to uploads, and scans over the configured page/time limits are rejected safely.
+
+### Calendar integration prerequisite
+
+The calendar integration requires Supabase Auth, the calendar RLS migration, and the Google token migration. Apply the migrations under `supabase/migrations/` to the intended Supabase project before using protected calendar routes. The legacy equivalent foundation migration is also retained under `database/migrations/` for projects using that workflow.
+
+For Google setup, create a Google Cloud project, enable the Google Calendar API, configure the OAuth consent screen, and create a Web application OAuth client. Register the exact backend callback URL, for example `https://your-project.vercel.app/api/v1/calendar/google/callback`, and the corresponding local callback during development. Set the server-only variables `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, `GOOGLE_TOKEN_ENCRYPTION_KEY`, and `FLASK_SECRET_KEY`. The frontend never receives these values. The OAuth flow validates signed, expiring state, and synchronization is available only for approved events after a Google account is connected.
 
 ## Testing
 

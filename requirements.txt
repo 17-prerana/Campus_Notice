@@ -1,0 +1,3 @@
+# Vercel discovers Python dependencies from the repository root. Keep the
+# application dependency list in its existing backend requirements file.
+-r backend/requirements.txt
