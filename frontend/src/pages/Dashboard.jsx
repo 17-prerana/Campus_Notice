@@ -13,7 +13,7 @@ import { persistHistory, removeNotice } from '../services/history'
 
 function Dashboard() {
   const [activeItem, setActiveItem] = useState('Overview')
-  const [result, setResult] = useState(null)
+  const [result, setResult] = useState(() => readOAuthSnapshot()?.result || null)
   const [history, setHistory] = useState(() => { try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]') } catch { return [] } })
   const [query, setQuery] = useState('')
   const [category, setCategory] = useState('All')
@@ -22,7 +22,7 @@ function Dashboard() {
   const [isProcessing, setIsProcessing] = useState(false)
   const [deletingId, setDeletingId] = useState(null)
   const [progress, setProgress] = useState({ stage: 'uploading', percent: 0 })
-  const [calendarEvents, setCalendarEvents] = useState(() => { try { return JSON.parse(localStorage.getItem(CALENDAR_STORAGE_KEY) || '[]') } catch { return [] } })
+  const [calendarEvents, setCalendarEvents] = useState(() => readOAuthSnapshot()?.calendarEvents || readStoredCalendarEvents())
   const [calendarPersistence, setCalendarPersistence] = useState({ state: 'local', message: '' })
   const calendarSessionRef = useRef(null)
   const calendarLoadedRef = useRef(false)
@@ -45,13 +45,12 @@ function Dashboard() {
     setCalendarPersistence({ state: 'loading', message: '' })
     getCalendarDrafts(session).then(({ events }) => {
       if (calendarSessionRef.current !== sessionKey) return
-      const drafts = Array.isArray(events) ? events.map((event) => ({
-        ...event,
-        id: event.source_event_key,
-        notice_filename: event.source_notice_id,
-        status: event.approval_status,
-      })) : []
-      setCalendarEvents(drafts)
+      const drafts = normalizeDrafts(events)
+      const snapshot = readOAuthSnapshot()
+      const restored = snapshot?.calendarEvents || []
+      const merged = mergeCalendarEvents(drafts, restored)
+      setCalendarEvents(merged)
+      if (snapshot?.result) clearOAuthSnapshot()
       calendarLoadedRef.current = true
       setCalendarPersistence({ state: 'saved', message: '' })
     }).catch((error) => {
@@ -89,9 +88,8 @@ function Dashboard() {
       setResult(response); setSuccessMessage(`Notice processed successfully using ${response.summary_mode === 'local' ? 'Local Summary' : 'AI Summary'}.`)
       const extracted = await extractCalendarEvents(response.summary, response.extracted_text).catch(() => ({ events: [] }))
       setCalendarEvents((items) => {
-        const previous = new Map(items.filter((item) => item.notice_filename === response.filename).map((item) => [item.id, item]))
-        const next = (extracted.events || []).map((event) => ({ ...event, notice_filename: response.filename, status: previous.get(event.id)?.status || event.status }))
-        return [...next, ...items.filter((item) => item.notice_filename !== response.filename)]
+        const next = mergeNoticeEvents(response.filename, extracted.events || [], items)
+        return [...next, ...items.filter((item) => noticeId(item) !== response.filename)]
       })
       const title = response.summary?.notice_title || response.filename
       const entry = { id: `${Date.now()}-${response.filename}`, title, filename: response.filename, category: response.summary?.department || 'General', uploadedAt: new Date().toISOString(), summary: response.summary, extracted_text: response.extracted_text, warning: response.warning }
@@ -113,12 +111,16 @@ function Dashboard() {
   }
 
   const clearResult = () => { if (!isProcessing) { setResult(null); setRequestError(''); setSuccessMessage('') } }
-  const openNotice = async (item) => { setResult({ success: true, filename: item.filename, extracted_text: item.extracted_text, summary: item.summary, summary_mode: 'saved', warning: item.warning }); const extracted = await extractCalendarEvents(item.summary, item.extracted_text).catch(() => ({ events: [] })); setCalendarEvents((items) => { const previous = new Map(items.filter((event) => event.notice_filename === item.filename).map((event) => [event.id, event])); return [...(extracted.events || []).map((event) => ({ ...event, notice_filename: item.filename, status: previous.get(event.id)?.status || event.status })), ...items.filter((event) => event.notice_filename !== item.filename)] }); window.scrollTo({ top: 0, behavior: 'smooth' }) }
+  const openNotice = async (item) => { setResult({ success: true, filename: item.filename, extracted_text: item.extracted_text, summary: item.summary, summary_mode: 'saved', warning: item.warning }); const extracted = await extractCalendarEvents(item.summary, item.extracted_text).catch(() => ({ events: [] })); setCalendarEvents((items) => [...mergeNoticeEvents(item.filename, extracted.events || [], items), ...items.filter((event) => noticeId(event) !== item.filename)]); window.scrollTo({ top: 0, behavior: 'smooth' }) }
+
+  const saveOAuthSnapshot = () => {
+    try { sessionStorage.setItem(OAUTH_SNAPSHOT_KEY, JSON.stringify({ result, calendarEvents })) } catch { /* Storage may be unavailable; OAuth still proceeds. */ }
+  }
 
   const updateVisibleCalendarEvents = (updated) => setCalendarEvents((items) => result?.filename
-    ? [...updated, ...items.filter((event) => event.notice_filename !== result.filename)]
+    ? [...updated, ...items.filter((event) => noticeId(event) !== result.filename)]
     : updated)
-  return <div className="min-h-screen bg-slate-50 md:flex" data-active-page={activeItem}><Sidebar activeItem={activeItem} onNavigate={navigateToSection}/><main className="min-w-0 flex-1 p-5 sm:p-8 lg:p-10"><header className="mb-8 flex flex-col gap-4 border-b border-slate-200 pb-6 sm:flex-row sm:items-start sm:justify-between" id="overview" tabIndex="-1"><div><p className="text-sm font-medium text-brand-700">Academic workspace</p><h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">Your notice command centre</h1><p className="mt-2 max-w-2xl text-sm leading-6 text-slate-500">Turn college circulars into clear actions, dates, and answers you can trust.</p></div></header><div className="grid gap-4 sm:grid-cols-3"><Stat label="Notices saved" value={history.length} icon="file"/><Stat label="Deadlines found" value={deadlines.length} icon="calendar"/><Stat label="Saved categories" value={categories.length - 1} icon="grid"/></div><div className="mt-6 grid gap-6 xl:grid-cols-[minmax(0,1.1fr)_minmax(360px,0.9fr)]"><div className="space-y-6"><div className="scroll-mt-5" id="upload-notice" tabIndex="-1"><FileUpload isProcessing={isProcessing} onClearResult={clearResult} onProcess={processFile} progress={progress} requestError={requestError} successMessage={successMessage}/></div><div className="scroll-mt-5" id="notice-history" tabIndex="-1"><History items={filteredHistory} query={query} category={category} categories={categories} deletingId={deletingId} onQuery={setQuery} onCategory={setCategory} onOpen={openNotice} onDelete={deleteNotice}/></div></div><div className="space-y-6"><SummaryPreview isProcessing={isProcessing} result={result}/><DeadlineList deadlines={result?.summary?.deadlines || deadlines}/><NoticeChat result={result}/></div></div><div className="mt-6"><CalendarReview events={calendarEvents.filter((event) => !result?.filename || event.notice_filename === result.filename)} onChange={updateVisibleCalendarEvents} authenticated={Boolean(session)} persistenceState={calendarPersistence.state} persistenceError={calendarPersistence.message}/></div><div className="mt-6 grid gap-6 lg:grid-cols-2"><InfoSection id="api-documentation" title="Privacy by design">Notice text is sent only to the configured processing API when you choose Process notice. Saved history remains in this browser.</InfoSection><InfoSection id="settings" title="Settings">Categories are inferred from notice summaries. Deadline metadata is ready for reminder integrations, but no notifications are sent automatically.</InfoSection></div></main></div>
+  return <div className="min-h-screen bg-slate-50 md:flex" data-active-page={activeItem}><Sidebar activeItem={activeItem} onNavigate={navigateToSection}/><main className="min-w-0 flex-1 p-5 sm:p-8 lg:p-10"><header className="mb-8 flex flex-col gap-4 border-b border-slate-200 pb-6 sm:flex-row sm:items-start sm:justify-between" id="overview" tabIndex="-1"><div><p className="text-sm font-medium text-brand-700">Academic workspace</p><h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">Your notice command centre</h1><p className="mt-2 max-w-2xl text-sm leading-6 text-slate-500">Turn college circulars into clear actions, dates, and answers you can trust.</p></div></header><div className="grid gap-4 sm:grid-cols-3"><Stat label="Notices saved" value={history.length} icon="file"/><Stat label="Deadlines found" value={deadlines.length} icon="calendar"/><Stat label="Saved categories" value={categories.length - 1} icon="grid"/></div><div className="mt-6 grid gap-6 xl:grid-cols-[minmax(0,1.1fr)_minmax(360px,0.9fr)]"><div className="space-y-6"><div className="scroll-mt-5" id="upload-notice" tabIndex="-1"><FileUpload isProcessing={isProcessing} onClearResult={clearResult} onProcess={processFile} progress={progress} requestError={requestError} successMessage={successMessage}/></div><div className="scroll-mt-5" id="notice-history" tabIndex="-1"><History items={filteredHistory} query={query} category={category} categories={categories} deletingId={deletingId} onQuery={setQuery} onCategory={setCategory} onOpen={openNotice} onDelete={deleteNotice}/></div></div><div className="space-y-6"><SummaryPreview isProcessing={isProcessing} result={result}/><DeadlineList deadlines={result?.summary?.deadlines || deadlines}/><NoticeChat result={result}/></div></div><div className="mt-6"><CalendarReview events={result?.filename ? calendarEvents.filter((event) => noticeId(event) === result.filename) : []} onChange={updateVisibleCalendarEvents} onBeforeConnect={saveOAuthSnapshot} authenticated={Boolean(session)} persistenceState={calendarPersistence.state} persistenceError={calendarPersistence.message}/></div><div className="mt-6 grid gap-6 lg:grid-cols-2"><InfoSection id="api-documentation" title="Privacy by design">Notice text is sent only to the configured processing API when you choose Process notice. Saved history remains in this browser.</InfoSection><InfoSection id="settings" title="Settings">Categories are inferred from notice summaries. Deadline metadata is ready for reminder integrations, but no notifications are sent automatically.</InfoSection></div></main></div>
 }
 
 function Stat({ label, value, icon }) { return <article className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm"><div className="flex items-center justify-between"><div><p className="text-sm font-medium text-slate-500">{label}</p><p className="mt-2 text-2xl font-bold text-slate-900">{value}</p></div><div className="grid h-10 w-10 place-items-center rounded-xl bg-brand-50 text-brand-700"><Icon name={icon} size={19}/></div></div></article> }
@@ -132,3 +134,19 @@ export default Dashboard
 
 const STORAGE_KEY = 'college-notice-history-v1'
 const CALENDAR_STORAGE_KEY = 'college-notice-calendar-review-v1'
+const OAUTH_SNAPSHOT_KEY = 'college-notice-oauth-return-v1'
+function noticeId(event) { return event?.notice_filename || event?.source_notice_id || '' }
+function normalizeDrafts(events) { return Array.isArray(events) ? events.map((event) => ({ ...event, id: event.source_event_key || event.id, notice_filename: event.source_notice_id, status: event.approval_status || event.status })) : [] }
+function readStoredCalendarEvents() { try { return JSON.parse(localStorage.getItem(CALENDAR_STORAGE_KEY) || '[]') } catch { return [] } }
+function readOAuthSnapshot() { try { return JSON.parse(sessionStorage.getItem(OAUTH_SNAPSHOT_KEY) || 'null') } catch { return null } }
+function clearOAuthSnapshot() { try { sessionStorage.removeItem(OAUTH_SNAPSHOT_KEY) } catch { /* no-op */ } }
+function mergeCalendarEvents(existing, incoming) {
+  const byKey = new Map(existing.map((event) => [`${noticeId(event)}:${event.id || event.source_event_key}`, event]))
+  incoming.forEach((event) => { const key = `${noticeId(event)}:${event.id || event.source_event_key}`; if (!byKey.has(key)) byKey.set(key, event) })
+  return [...byKey.values()]
+}
+function mergeNoticeEvents(sourceId, generated, existing) {
+  const saved = existing.filter((event) => noticeId(event) === sourceId)
+  const byKey = new Map(saved.map((event) => [event.id || event.source_event_key, event]))
+  return generated.map((event) => ({ ...event, notice_filename: sourceId, ...(byKey.get(event.id) || {}) }))
+}

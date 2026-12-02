@@ -138,6 +138,11 @@ This repository deploys as one Vercel project. The Vite frontend is built from `
    | `GEMINI_MODEL` | Optional; defaults to `gemini-3.5-flash-lite` |
    | `GEMINI_FALLBACK_MODEL` | Optional; set only to a model verified for this key and `generateContent` |
    | `FRONTEND_URL` | Optional exact frontend origin, for example `https://your-project.vercel.app`; Vercel uses `VERCEL_URL` automatically when omitted |
+   | `SUPABASE_URL` / `SUPABASE_ANON_KEY` | Server-side Supabase Auth verification for calendar routes |
+   | `SUPABASE_SERVICE_ROLE_KEY` | Server-only key used to persist encrypted Google connection records |
+   | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Server-only Google OAuth credentials |
+   | `GOOGLE_REDIRECT_URI` | Exact production callback URL ending in `/api/v1/calendar/google/callback` |
+   | `GOOGLE_TOKEN_ENCRYPTION_KEY` / `FLASK_SECRET_KEY` | Server-only token encryption and OAuth state signing keys |
 
    Do not set `VITE_API_BASE_URL` in Vercel. The production frontend uses the same-origin API paths `/api/health` and `/api/v1/summarize`, so the Gemini key is never shipped to the browser.
 5. Deploy from the Vercel dashboard. Confirm `GET https://your-project.vercel.app/api/health` returns a healthy JSON response, then test a small PDF or image upload.

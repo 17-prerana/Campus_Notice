@@ -47,7 +47,9 @@ class Config:
     # URL when FRONTEND_URL has not been configured explicitly; same-origin
     # requests do not need CORS, but this keeps cross-origin API calls from a
     # Vercel preview/deployment origin working as well.
-    _VERCEL_URL = os.getenv('VERCEL_URL')
+    # VERCEL_URL is a deployment/preview hostname. OAuth must return to the
+    # stable production hostname when Vercel provides it.
+    _VERCEL_URL = os.getenv('VERCEL_PROJECT_PRODUCTION_URL') or os.getenv('VERCEL_URL')
     FRONTEND_URL = (
         os.getenv('FRONTEND_URL')
         or (f'https://{_VERCEL_URL}' if IS_PRODUCTION and _VERCEL_URL else None)

@@ -28,6 +28,8 @@ class FakeQuery:
         self.rows = None
     def table(self, _name): return self
     def select(self, _columns): return self
+    def eq(self, *_args): return self
+    def limit(self, *_args): return self
     def order(self, *_args, **_kwargs): return self
     def upsert(self, rows, **_kwargs): self.rows = rows; return self
     def execute(self): return SimpleNamespace(data=self.data or self.rows or [])
@@ -123,6 +125,19 @@ class CalendarAuthTests(unittest.TestCase):
     def test_calendar_drafts_require_authentication(self):
         response = create_app().test_client().get('/api/v1/calendar/drafts')
         self.assertEqual(response.status_code, 401)
+
+    @patch('routes.calendar.create_supabase_database_client')
+    @patch('services.calendar_auth.create_supabase_auth_client')
+    def test_google_status_is_scoped_to_verified_user(self, create_auth, create_database):
+        create_auth.return_value = FakeAuthClient(SimpleNamespace(user=SimpleNamespace(id=USER_ID)))
+        database = FakeQuery([{'connection_status': 'connected'}])
+        create_database.return_value = database
+        response = create_app().test_client().get(
+            '/api/v1/calendar/google/status',
+            headers={'Authorization': 'Bearer valid-token'},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.get_json()['connected'])
 
 
 if __name__ == '__main__':

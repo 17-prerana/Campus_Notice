@@ -164,7 +164,8 @@ def _draft_row(event):
     return {
         'user_id': g.calendar_user['user_id'],
         'source_notice_id': str(
-            event.get('notice_filename')
+            event.get('source_notice_id')
+            or event.get('notice_filename')
             or event.get('source_notice_title')
             or 'unknown-notice'
         )[:500],

@@ -117,7 +117,9 @@ def _decrypt_token(config, encrypted_token):
 
 def _supabase_admin(config):
     url = config.get("SUPABASE_URL")
-    secret = config.get("SUPABASE_SECRET_KEY")
+    # Supabase's current dashboard calls this the service-role key; retain the
+    # legacy name for existing deployments. This key remains server-only.
+    secret = config.get("SUPABASE_SERVICE_ROLE_KEY") or config.get("SUPABASE_SECRET_KEY")
 
     if not url or not secret:
         raise GoogleOAuthError(
